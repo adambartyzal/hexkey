@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="14" fill="#1f2328"/>
+  <!-- Hexagonal socket accent -->
+  <polygon points="46,16 53,20 53,28 46,32 39,28 39,20" fill="none" stroke="#d4ff00" stroke-width="2.6" stroke-linejoin="round" opacity="0.45"/>
+  <!-- L-shaped hex key (Allen key / imbus) -->
+  <path d="M18 52 L18 22 C18 16 21 13 27 13 L46 13 L46 21 L29 21 C27 21 26 22 26 24 L26 52 Z" fill="#d4ff00"/>
+  <!-- Metallic bevel highlight -->
+  <path d="M21 50 L21 22 C21 18 23 16 27 16 L44 16" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" opacity="0.55"/>
+</svg>

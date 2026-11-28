@@ -1,0 +1,571 @@
+/* ==========================================================================
+   Hexkey — GitHub-style Markdown (Light & Dark) + A4 Print Rules
+   Zero JavaScript
+   ========================================================================== */
+
+:root,
+[data-theme="light"] {
+  --bg-canvas: #ffffff;
+  --bg-subtle: #f6f8fa;
+  --bg-header: #f6f8fa;
+  --fg-default: #1f2328;
+  --fg-muted: #656d76;
+  --fg-accent: #0969da;
+  --border-default: #d0d7de;
+  --border-muted: #d8dee4;
+  --code-bg: rgba(175, 184, 193, 0.2);
+  --pre-bg: #f6f8fa;
+  --table-alt-bg: #f6f8fa;
+  --btn-bg: #ffffff;
+  --btn-hover-bg: #f3f4f6;
+  --btn-border: rgba(31, 35, 40, 0.15);
+  --danger-bg: #ffebe9;
+  --danger-border: rgba(255, 129, 130, 0.4);
+  --danger-fg: #cf222e;
+}
+
+[data-theme="dark"] {
+  --bg-canvas: #0d1117;
+  --bg-subtle: #161b22;
+  --bg-header: #161b22;
+  --fg-default: #e6edf3;
+  --fg-muted: #8d96a0;
+  --fg-accent: #4493f8;
+  --border-default: #30363d;
+  --border-muted: #21262d;
+  --code-bg: rgba(110, 118, 129, 0.4);
+  --pre-bg: #161b22;
+  --table-alt-bg: #161b22;
+  --btn-bg: #21262d;
+  --btn-hover-bg: #30363d;
+  --btn-border: rgba(240, 246, 252, 0.1);
+  --danger-bg: rgba(248, 81, 73, 0.1);
+  --danger-border: rgba(248, 81, 73, 0.4);
+  --danger-fg: #f85149;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  background-color: var(--bg-canvas);
+  color: var(--fg-default);
+  font-family: "Noto Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  font-size: 16px;
+  line-height: 1.5;
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background-color: var(--bg-canvas);
+  color: var(--fg-default);
+}
+
+/* Header */
+.site-header {
+  background-color: var(--bg-header);
+  border-bottom: 1px solid var(--border-default);
+}
+
+.header-inner {
+  max-width: 980px;
+  margin: 0 auto;
+  padding: 12px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.header-nav {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 14px;
+}
+
+.brand-link {
+  font-weight: 600;
+  color: var(--fg-default);
+  text-decoration: none;
+}
+
+.brand-link:hover {
+  color: var(--fg-accent);
+  text-decoration: underline;
+}
+
+.nav-sep {
+  color: var(--fg-muted);
+}
+
+.current-doc {
+  color: var(--fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.theme-form {
+  margin: 0;
+  flex-shrink: 0;
+}
+
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  appearance: none;
+  background-color: var(--btn-bg);
+  color: var(--fg-default);
+  border: 1px solid var(--btn-border);
+  border-radius: 6px;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.icon-btn:hover {
+  background-color: var(--btn-hover-bg);
+  text-decoration: none;
+}
+
+/* Main container */
+.page-main {
+  max-width: 980px;
+  margin: 0 auto;
+  padding: 32px 24px 64px;
+}
+
+/* Cover page is hidden on screen */
+.print-cover {
+  display: none;
+}
+
+/* Print-only light mermaid SVG is hidden on screen */
+.mermaid-print-only {
+  display: none;
+}
+
+/* ==========================================================================
+   GitHub Markdown Styling (.markdown-body)
+   ========================================================================== */
+
+.markdown-body {
+  color: var(--fg-default);
+  font-size: 16px;
+  line-height: 1.6;
+  word-wrap: break-word;
+}
+
+.markdown-body > *:first-child {
+  margin-top: 0 !important;
+}
+
+.markdown-body > *:last-child {
+  margin-bottom: 0 !important;
+}
+
+.markdown-body a {
+  color: var(--fg-accent);
+  text-decoration: none;
+}
+
+.markdown-body a:hover {
+  text-decoration: underline;
+}
+
+.markdown-body h1,
+.markdown-body h2,
+.markdown-body h3,
+.markdown-body h4,
+.markdown-body h5,
+.markdown-body h6 {
+  margin-top: 24px;
+  margin-bottom: 16px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.markdown-body h1 {
+  font-size: 2em;
+  padding-bottom: 0.3em;
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.markdown-body h2 {
+  font-size: 1.5em;
+  padding-bottom: 0.3em;
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.markdown-body h3 {
+  font-size: 1.25em;
+}
+
+.markdown-body h4 {
+  font-size: 1em;
+}
+
+.markdown-body h5 {
+  font-size: 0.875em;
+}
+
+.markdown-body h6 {
+  font-size: 0.85em;
+  color: var(--fg-muted);
+}
+
+.markdown-body p,
+.markdown-body blockquote,
+.markdown-body ul,
+.markdown-body ol,
+.markdown-body dl,
+.markdown-body table,
+.markdown-body pre {
+  margin-top: 0;
+  margin-bottom: 16px;
+}
+
+.markdown-body hr {
+  height: 0.25em;
+  padding: 0;
+  margin: 24px 0;
+  background-color: var(--border-default);
+  border: 0;
+}
+
+.markdown-body blockquote {
+  padding: 0 1em;
+  color: var(--fg-muted);
+  border-left: 0.25em solid var(--border-default);
+}
+
+.markdown-body blockquote > :first-child {
+  margin-top: 0;
+}
+
+.markdown-body blockquote > :last-child {
+  margin-bottom: 0;
+}
+
+.markdown-body ul,
+.markdown-body ol {
+  padding-left: 2em;
+}
+
+.markdown-body ul ul,
+.markdown-body ul ol,
+.markdown-body ol ol,
+.markdown-body ol ul {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+
+.markdown-body li + li {
+  margin-top: 0.25em;
+}
+
+.markdown-body li > p {
+  margin-top: 16px;
+}
+
+.markdown-body input[type="checkbox"] {
+  margin: 0 0.35em 0.15em -1.4em;
+  vertical-align: middle;
+}
+
+.markdown-body code {
+  padding: 0.2em 0.4em;
+  margin: 0;
+  font-size: 85%;
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  background-color: var(--code-bg);
+  border-radius: 6px;
+}
+
+.markdown-body pre {
+  padding: 16px;
+  overflow: auto;
+  font-size: 85%;
+  line-height: 1.45;
+  background-color: var(--pre-bg);
+  border: 1px solid var(--border-muted);
+  border-radius: 6px;
+}
+
+.markdown-body pre code {
+  display: inline;
+  padding: 0;
+  margin: 0;
+  overflow: visible;
+  line-height: inherit;
+  word-wrap: normal;
+  background-color: transparent;
+  border: 0;
+  font-size: 100%;
+}
+
+.markdown-body table {
+  border-spacing: 0;
+  border-collapse: collapse;
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  overflow: auto;
+}
+
+.markdown-body table th {
+  font-weight: 600;
+}
+
+.markdown-body table th,
+.markdown-body table td {
+  padding: 6px 13px;
+  border: 1px solid var(--border-default);
+}
+
+.markdown-body table tr {
+  background-color: var(--bg-canvas);
+  border-top: 1px solid var(--border-muted);
+}
+
+.markdown-body table tr:nth-child(2n) {
+  background-color: var(--table-alt-bg);
+}
+
+.markdown-body img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 4px;
+}
+
+/* Mermaid diagrams */
+.mermaid-diagram {
+  margin: 20px 0;
+  padding: 16px;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-muted);
+  border-radius: 6px;
+  text-align: center;
+  overflow-x: auto;
+}
+
+.mermaid-diagram svg {
+  max-width: 100%;
+  height: auto;
+  display: block;
+  margin: 0 auto;
+}
+
+.mermaid-error {
+  margin: 16px 0;
+  padding: 12px 16px;
+  background-color: var(--danger-bg);
+  border: 1px solid var(--danger-border);
+  border-radius: 6px;
+  color: var(--danger-fg);
+}
+
+.mermaid-error pre {
+  margin-top: 8px;
+  margin-bottom: 0;
+}
+
+/* Error page */
+.error-box {
+  text-align: center;
+  padding: 48px 16px;
+}
+
+.error-code {
+  font-size: 4rem;
+  font-weight: 700;
+  color: var(--fg-muted);
+  line-height: 1;
+  margin-bottom: 12px;
+}
+
+.error-box a {
+  color: var(--fg-accent);
+  text-decoration: none;
+}
+
+.error-box a:hover {
+  text-decoration: underline;
+}
+
+/* ==========================================================================
+   Print Stylesheet — A4, Thesis Margins, Cover Page, Bottom-Center Page Number
+   ========================================================================== */
+
+@page {
+  size: A4 portrait;
+  /* Výchozí okraje jako ve Wordu (25 mm ze všech stran) */
+  margin: 25mm;
+
+  @bottom-center {
+    content: counter(page);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    font-size: 10pt;
+    color: #57606a;
+  }
+}
+
+@page :first {
+  margin: 25mm;
+
+  @bottom-center {
+    content: none;
+  }
+}
+
+@media print {
+  :root,
+  [data-theme="light"],
+  [data-theme="dark"] {
+    --bg-canvas: #ffffff;
+    --bg-subtle: #ffffff;
+    --fg-default: #1f2328;
+    --fg-muted: #57606a;
+    --fg-accent: #1f2328;
+    --border-default: #d0d7de;
+    --border-muted: #d8dee4;
+    --code-bg: #f6f8fa;
+    --pre-bg: #f6f8fa;
+    --table-alt-bg: #f6f8fa;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #1f2328 !important;
+    font-size: 11pt;
+    line-height: 1.5;
+  }
+
+  .site-header {
+    display: none !important;
+  }
+
+  /* První prázdná strana s názvem manuálu a logem přesně uprostřed */
+  .print-cover {
+    display: flex !important;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10mm;
+    text-align: center;
+    height: 245mm;
+    width: 100%;
+    break-after: page;
+    page-break-after: always;
+  }
+
+  .print-cover-title {
+    margin: 0;
+    padding: 0 12mm;
+    font-size: 26pt;
+    font-weight: 700;
+    line-height: 1.25;
+    color: #1f2328;
+  }
+
+  .print-cover-logo {
+    width: 65mm;
+    height: auto;
+    display: block;
+  }
+
+  .page-main {
+    max-width: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  .markdown-body {
+    font-size: 11pt;
+    line-height: 1.5;
+  }
+
+  .markdown-body a {
+    color: #1f2328;
+    text-decoration: none;
+  }
+
+  .markdown-body h1,
+  .markdown-body h2,
+  .markdown-body h3,
+  .markdown-body h4,
+  .markdown-body h5,
+  .markdown-body h6 {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+
+  .markdown-body table {
+    display: table;
+    width: 100%;
+    max-width: 100%;
+    overflow: visible;
+  }
+
+  .markdown-body tr,
+  .markdown-body pre,
+  .markdown-body blockquote {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  /* Obrázky: 80 % šířky, max. 95 mm na výšku aby se vešly 2 kroky s textem na stranu */
+  .markdown-body img {
+    display: block;
+    width: 80% !important;
+    max-width: 80% !important;
+    height: auto !important;
+    max-height: 95mm !important;
+    object-fit: contain;
+    margin: 10pt auto;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  /* V tmavém režimu při tisku použít světlou variantu Mermaid SVG */
+  .mermaid-screen {
+    display: none !important;
+  }
+
+  .mermaid-print-only {
+    display: block !important;
+  }
+
+  .mermaid-diagram {
+    background: #ffffff !important;
+    border: none;
+    padding: 0;
+    margin: 12pt 0;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .mermaid-diagram svg {
+    max-width: 100%;
+    max-height: 40vh;
+    width: auto;
+    height: auto;
+  }
+}
