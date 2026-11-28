@@ -34,6 +34,7 @@ var blockedExtensions = map[string]bool{
 // Server serves rendered Markdown pages, PDF exports, and static assets from a content directory.
 type Server struct {
 	contentDir string
+	siteName   string
 	root       *os.Root
 	renderer   *render.MarkdownRenderer
 	pdf        *render.PDFRenderer
@@ -46,7 +47,10 @@ type Server struct {
 }
 
 // NewServer creates a new HTTP Server rooted at contentDir.
-func NewServer(contentDir string, renderer *render.MarkdownRenderer, pdfRenderer *render.PDFRenderer) (*Server, error) {
+func NewServer(contentDir, siteName string, renderer *render.MarkdownRenderer, pdfRenderer *render.PDFRenderer) (*Server, error) {
+	if strings.TrimSpace(siteName) == "" {
+		siteName = "Hexkey"
+	}
 	absDir, err := filepath.Abs(contentDir)
 	if err != nil {
 		return nil, err
@@ -80,6 +84,7 @@ func NewServer(contentDir string, renderer *render.MarkdownRenderer, pdfRenderer
 	sum := sha256.Sum256(styleCSS)
 	s := &Server{
 		contentDir: absDir,
+		siteName:   siteName,
 		root:       root,
 		renderer:   renderer,
 		pdf:        pdfRenderer,
@@ -158,7 +163,7 @@ func (s *Server) handleContent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !isAllowedPath(rel) {
-		s.renderError(w, http.StatusNotFound, "Stránka nenalezena", "Požadovaný soubor nebyl nalezen.", theme, r.URL.RequestURI())
+		s.renderError(w, http.StatusNotFound, "Not Found", "The requested document could not be found.", theme, r.URL.RequestURI())
 		return
 	}
 
@@ -172,40 +177,40 @@ func (s *Server) handleContent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.renderError(w, http.StatusNotFound, "Stránka nenalezena", "Požadovaný dokument nebyl nalezen.", theme, r.URL.RequestURI())
+	s.renderError(w, http.StatusNotFound, "Not Found", "The requested document could not be found.", theme, r.URL.RequestURI())
 }
 
 func (s *Server) handlePDF(w http.ResponseWriter, r *http.Request) {
 	theme := currentTheme(r)
 	if s.pdf == nil {
-		s.renderError(w, http.StatusServiceUnavailable, "PDF nedostupné", "Generátor PDF není inicializován.", theme, r.URL.RequestURI())
+		s.renderError(w, http.StatusServiceUnavailable, "PDF Unavailable", "PDF generator is not initialized.", theme, r.URL.RequestURI())
 		return
 	}
 
 	rel := cleanRelPath(r.PathValue("path"))
 	if rel != "" && !isAllowedPath(rel) {
-		s.renderError(w, http.StatusNotFound, "Dokument nenalezen", "Požadovaný dokument nebyl nalezen.", theme, r.URL.RequestURI())
+		s.renderError(w, http.StatusNotFound, "Not Found", "The requested document could not be found.", theme, r.URL.RequestURI())
 		return
 	}
 
 	mdRel, isIndex, ok := s.resolveMarkdown(rel)
 	if !ok {
-		s.renderError(w, http.StatusNotFound, "Dokument nenalezen", "Požadovaný dokument nebyl nalezen.", theme, r.URL.RequestURI())
+		s.renderError(w, http.StatusNotFound, "Not Found", "The requested document could not be found.", theme, r.URL.RequestURI())
 		return
 	}
 
 	src, err := s.readFile(mdRel)
 	if err != nil {
-		s.renderError(w, http.StatusNotFound, "Dokument nenalezen", "Požadovaný dokument nebyl nalezen.", theme, r.URL.RequestURI())
+		s.renderError(w, http.StatusNotFound, "Not Found", "The requested document could not be found.", theme, r.URL.RequestURI())
 		return
 	}
 
-	title := documentTitle(mdRel, src, isIndex)
+	title := s.documentTitle(mdRel, src, isIndex)
 	baseDir := filepath.Dir(filepath.Join(s.contentDir, filepath.FromSlash(mdRel)))
 
 	pdfBytes, err := s.pdf.RenderPDF(title, src, baseDir)
 	if err != nil {
-		s.renderError(w, http.StatusInternalServerError, "Chyba generování PDF", "Nepodařilo se vygenerovat PDF dokument.", theme, r.URL.RequestURI())
+		s.renderError(w, http.StatusInternalServerError, "PDF Error", "Failed to generate PDF document.", theme, r.URL.RequestURI())
 		return
 	}
 
@@ -254,6 +259,7 @@ func (s *Server) readFile(relPath string) ([]byte, error) {
 }
 
 type pageData struct {
+	SiteName   string
 	Title      string
 	Theme      string
 	NextTheme  string
@@ -268,16 +274,16 @@ func (s *Server) serveMarkdown(w http.ResponseWriter, r *http.Request, relPath s
 	src, err := s.readFile(relPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			s.renderError(w, http.StatusNotFound, "Stránka nenalezena", "Požadovaný dokument nebyl nalezen.", theme, r.URL.RequestURI())
+			s.renderError(w, http.StatusNotFound, "Not Found", "The requested document could not be found.", theme, r.URL.RequestURI())
 			return
 		}
-		s.renderError(w, http.StatusInternalServerError, "Chyba serveru", "Nepodařilo se načíst dokument.", theme, r.URL.RequestURI())
+		s.renderError(w, http.StatusInternalServerError, "Server Error", "Failed to load document.", theme, r.URL.RequestURI())
 		return
 	}
 
 	rendered, err := s.renderer.Render(src, theme)
 	if err != nil {
-		s.renderError(w, http.StatusInternalServerError, "Chyba vykreslení", "Nepodařilo se převést Markdown.", theme, r.URL.RequestURI())
+		s.renderError(w, http.StatusInternalServerError, "Render Error", "Failed to render Markdown.", theme, r.URL.RequestURI())
 		return
 	}
 
@@ -287,7 +293,8 @@ func (s *Server) serveMarkdown(w http.ResponseWriter, r *http.Request, relPath s
 	}
 
 	data := pageData{
-		Title:      documentTitle(relPath, src, isIndex),
+		SiteName:   s.siteName,
+		Title:      s.documentTitle(relPath, src, isIndex),
 		Theme:      theme,
 		NextTheme:  otherTheme(theme),
 		CurrentURL: r.URL.RequestURI(),
@@ -322,6 +329,7 @@ func (s *Server) serveStaticFile(w http.ResponseWriter, r *http.Request, relPath
 }
 
 type errorData struct {
+	SiteName   string
 	Code       int
 	Title      string
 	Message    string
@@ -333,6 +341,7 @@ type errorData struct {
 
 func (s *Server) renderError(w http.ResponseWriter, code int, title, message, theme, currentURL string) {
 	data := errorData{
+		SiteName:   s.siteName,
 		Code:       code,
 		Title:      title,
 		Message:    message,
@@ -389,7 +398,7 @@ func isAllowedPath(rel string) bool {
 	return !blockedExtensions[strings.ToLower(path.Ext(rel))]
 }
 
-func documentTitle(relPath string, src []byte, isIndex bool) string {
+func (s *Server) documentTitle(relPath string, src []byte, isIndex bool) string {
 	if h1 := render.ExtractFirstHeading(src); h1 != "" {
 		lower := strings.ToLower(strings.TrimSpace(h1))
 		if isIndex || (lower != "obsah" && lower != "table of contents" && lower != "toc") {
@@ -397,7 +406,7 @@ func documentTitle(relPath string, src []byte, isIndex bool) string {
 		}
 	}
 	if isIndex {
-		return "Hexkey"
+		return s.siteName
 	}
 	base := path.Base(relPath)
 	base = strings.TrimSuffix(base, path.Ext(base))
@@ -405,7 +414,7 @@ func documentTitle(relPath string, src []byte, isIndex bool) string {
 	base = strings.ReplaceAll(base, "_", " ")
 	base = strings.TrimSpace(base)
 	if base == "" {
-		return "Hexkey"
+		return s.siteName
 	}
 	return base
 }

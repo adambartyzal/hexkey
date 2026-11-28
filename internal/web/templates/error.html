@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="cs" data-theme="{{.Theme}}">
+<html lang="en" data-theme="{{.Theme}}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -10,8 +10,8 @@
 <body>
   <header class="site-header">
     <div class="header-inner">
-      <nav class="header-nav" aria-label="Navigace">
-        <a class="brand-link" href="/">Hexkey</a>
+      <nav class="header-nav" aria-label="Navigation">
+        <a class="brand-link" href="/">{{.SiteName}}</a>
       </nav>
       <form class="theme-form" method="POST" action="/theme">
         <input type="hidden" name="theme" value="{{.NextTheme}}">
@@ -44,7 +44,7 @@
       <div class="error-code">{{.Code}}</div>
       <h1>{{.Title}}</h1>
       <p>{{.Message}}</p>
-      <p><a href="/">Zpět na hlavní stránku</a></p>
+      <p><a href="/">← Home</a></p>
     </div>
   </main>
 </body>

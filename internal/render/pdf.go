@@ -24,9 +24,6 @@ import (
 	"github.com/yuin/goldmark/text"
 )
 
-//go:embed assets/logo.png
-var coverLogoPNG []byte
-
 //go:embed assets/fonts/NotoSans-Regular.ttf
 var fontNotoRegular []byte
 
@@ -56,18 +53,47 @@ const (
 // PDFRenderer converts Markdown into a standardized A4 PDF with a centered cover page,
 // 25 mm margins, bottom-center page numbers, Noto Sans typography, images, SVGs, and Mermaid.
 type PDFRenderer struct {
-	md  *MarkdownRenderer
-	svg *svgRasterizer
+	md       *MarkdownRenderer
+	svg      *svgRasterizer
+	logoData []byte
+	logoType string
 }
 
 // NewPDFRenderer creates a PDFRenderer backed by MarkdownRenderer's Mermaid engine
-// and an embedded pure-Go WASM resvg rasterizer.
-func NewPDFRenderer(md *MarkdownRenderer) (*PDFRenderer, error) {
+// and an embedded pure-Go WASM resvg rasterizer. logoPath is an optional path to
+// a PNG/JPEG/GIF image placed under the cover page title.
+func NewPDFRenderer(md *MarkdownRenderer, logoPath string) (*PDFRenderer, error) {
 	svgR, err := newSVGRasterizer()
 	if err != nil {
 		return nil, err
 	}
-	return &PDFRenderer{md: md, svg: svgR}, nil
+
+	var logoData []byte
+	var logoType string
+	if strings.TrimSpace(logoPath) != "" {
+		raw, err := os.ReadFile(logoPath)
+		if err != nil {
+			_ = svgR.Close()
+			return nil, fmt.Errorf("read cover logo %q: %w", logoPath, err)
+		}
+		_, format, err := image.DecodeConfig(bytes.NewReader(raw))
+		if err != nil {
+			_ = svgR.Close()
+			return nil, fmt.Errorf("decode cover logo %q: %w", logoPath, err)
+		}
+		logoType = strings.ToUpper(format)
+		if logoType == "JPEG" {
+			logoType = "JPG"
+		}
+		logoData = raw
+	}
+
+	return &PDFRenderer{
+		md:       md,
+		svg:      svgR,
+		logoData: logoData,
+		logoType: logoType,
+	}, nil
 }
 
 // Close releases the underlying WASM SVG rasterizer resources.
@@ -105,7 +131,7 @@ func (p *PDFRenderer) RenderPDF(title string, mdSrc []byte, baseDir string) ([]b
 		doc.CellFormat(0, 6, fmt.Sprintf("%d", doc.PageNo()), "", 0, "C", false, 0, "")
 	})
 
-	drawCoverPage(doc, title)
+	drawCoverPage(doc, title, p.logoData, p.logoType)
 
 	// Page 2+: Manual content.
 	doc.AddPage()
@@ -130,7 +156,7 @@ func (p *PDFRenderer) RenderPDF(title string, mdSrc []byte, baseDir string) ([]b
 	return out.Bytes(), nil
 }
 
-func drawCoverPage(doc *fpdf.Fpdf, title string) {
+func drawCoverPage(doc *fpdf.Fpdf, title string, logoData []byte, logoType string) {
 	doc.AddPage()
 	doc.SetFont("NotoSans", "B", 26)
 	doc.SetTextColor(31, 35, 40)
@@ -145,8 +171,8 @@ func drawCoverPage(doc *fpdf.Fpdf, title string) {
 	titleH := float64(len(lines)) * coverLineH
 
 	var logoH float64
-	if len(coverLogoPNG) > 0 {
-		if cfg, _, err := image.DecodeConfig(bytes.NewReader(coverLogoPNG)); err == nil && cfg.Width > 0 && cfg.Height > 0 {
+	if len(logoData) > 0 && logoType != "" {
+		if cfg, _, err := image.DecodeConfig(bytes.NewReader(logoData)); err == nil && cfg.Width > 0 && cfg.Height > 0 {
 			logoH = logoW * float64(cfg.Height) / float64(cfg.Width)
 		}
 	}
@@ -161,8 +187,8 @@ func drawCoverPage(doc *fpdf.Fpdf, title string) {
 	doc.MultiCell(pdfContentW, coverLineH, safeTitle, "", "C", false)
 
 	if logoH > 0 {
-		logoOpts := fpdf.ImageOptions{ImageType: "PNG", ReadDpi: false}
-		doc.RegisterImageOptionsReader("cover_logo", logoOpts, bytes.NewReader(coverLogoPNG))
+		logoOpts := fpdf.ImageOptions{ImageType: logoType, ReadDpi: false}
+		doc.RegisterImageOptionsReader("cover_logo", logoOpts, bytes.NewReader(logoData))
 		doc.ImageOptions("cover_logo", (pdfPageW-logoW)/2.0, startY+titleH+logoGap, logoW, logoH, false, logoOpts, 0, "")
 	}
 }

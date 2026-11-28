@@ -22,7 +22,7 @@ func newTestServer(t *testing.T) *Server {
 	if err != nil {
 		t.Fatalf("NewMarkdownRenderer: %v", err)
 	}
-	pdfRenderer, err := render.NewPDFRenderer(mdRenderer)
+	pdfRenderer, err := render.NewPDFRenderer(mdRenderer, "")
 	if err != nil {
 		t.Fatalf("NewPDFRenderer: %v", err)
 	}
@@ -59,7 +59,7 @@ func newTestServer(t *testing.T) *Server {
 		t.Fatalf("write jpeg: %v", err)
 	}
 
-	srv, err := NewServer(contentDir, mdRenderer, pdfRenderer)
+	srv, err := NewServer(contentDir, "Freebike Docs", mdRenderer, pdfRenderer)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}

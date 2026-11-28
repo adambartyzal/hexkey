@@ -17,6 +17,8 @@ import (
 func main() {
 	contentDir := flag.String("dir", "./content", "Path to the Markdown content directory")
 	port := flag.Int("port", 8080, "HTTP server port")
+	siteName := flag.String("name", "Hexkey", "Site name shown in the top-left header and page title")
+	logoPath := flag.String("logo", "", "Optional path to a cover logo image (PNG/JPEG) for PDF export")
 	flag.Parse()
 
 	mdRenderer, err := render.NewMarkdownRenderer()
@@ -24,13 +26,13 @@ func main() {
 		log.Fatalf("failed to initialize renderer: %v", err)
 	}
 
-	pdfRenderer, err := render.NewPDFRenderer(mdRenderer)
+	pdfRenderer, err := render.NewPDFRenderer(mdRenderer, *logoPath)
 	if err != nil {
 		log.Fatalf("failed to initialize PDF renderer: %v", err)
 	}
 	defer pdfRenderer.Close()
 
-	srv, err := web.NewServer(*contentDir, mdRenderer, pdfRenderer)
+	srv, err := web.NewServer(*contentDir, *siteName, mdRenderer, pdfRenderer)
 	if err != nil {
 		log.Fatalf("failed to initialize server for %q: %v", *contentDir, err)
 	}

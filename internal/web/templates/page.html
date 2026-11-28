@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="cs" data-theme="{{.Theme}}">
+<html lang="en" data-theme="{{.Theme}}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{{.Title}} — Hexkey</title>
+  <title>{{.Title}} — {{.SiteName}}</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="stylesheet" href="/static/style.css?v={{.StyleHash}}">
 </head>
@@ -11,7 +11,7 @@
   <header class="site-header">
     <div class="header-inner">
       <nav class="header-nav" aria-label="Navigation">
-        <a class="brand-link" href="/">Hexkey</a>
+        <a class="brand-link" href="/">{{.SiteName}}</a>
         {{if not .IsIndex}}
         <span class="nav-sep" aria-hidden="true">/</span>
         <span class="current-doc">{{.Title}}</span>
