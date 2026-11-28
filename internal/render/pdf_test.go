@@ -61,6 +61,9 @@ func TestRenderPDFDocument(t *testing.T) {
 --- | ---
 Příliš žluťoučký kůň | 123
 
+> [!WARNING]
+> Nebezpečné napětí.
+
 <img width="400" src="./images/sample.png">
 
 ` + "```mermaid\nflowchart LR\n    A[Start] --> B[Krok 1]\n    B --> C[Konec]\n```\n")
@@ -93,7 +96,7 @@ func TestRenderPDFWithMermaid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RenderSVG: %v", err)
 	}
-	pngBytes, w, h, err := pdfR.rasterizeSVG([]byte(svg), "")
+	pngBytes, w, h, err := pdfR.svg.renderPNG([]byte(svg), "")
 	if err != nil {
 		t.Fatalf("rasterizeSVG mermaid: %v", err)
 	}

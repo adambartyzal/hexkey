@@ -8,7 +8,6 @@ import (
 
 	"github.com/f1sherb0y/mermaid-go"
 	_ "github.com/f1sherb0y/mermaid-go/diagrams"
-	"github.com/f1sherb0y/mermaid-go/scene"
 	"github.com/f1sherb0y/mermaid-go/text"
 )
 
@@ -19,8 +18,7 @@ type MermaidRenderer struct {
 	cache map[string]string
 }
 
-// NewMermaidRenderer creates a MermaidRenderer using embedded Go fonts so the
-// application stays a self-contained single binary.
+// NewMermaidRenderer creates a MermaidRenderer using embedded Noto Sans fonts.
 func NewMermaidRenderer() (*MermaidRenderer, error) {
 	fonts := text.NewFonts()
 	fontEntries := []struct {
@@ -50,44 +48,8 @@ func NewMermaidRenderer() (*MermaidRenderer, error) {
 	}, nil
 }
 
-// RenderScene renders a Mermaid diagram source to a vector Scene (for PDF drawing).
-func (m *MermaidRenderer) RenderScene(src, theme string) (*scene.Scene, error) {
-	mermaidTheme := "default"
-	if theme == "dark" {
-		mermaidTheme = "dark"
-	}
-
-	key := cacheKey(src, mermaidTheme)
-	id := "mermaid-" + key[:12]
-	opts := mermaid.Options{
-		Fonts: m.fonts,
-		ID:    id,
-		Config: map[string]any{
-			"theme":  mermaidTheme,
-			"layout": "elk",
-			"flowchart": map[string]any{
-				"defaultRenderer": "elk",
-				"curve":           "stepAfter",
-			},
-		},
-	}
-
-	sc, err := mermaid.Render(src, opts)
-	if err != nil {
-		opts.Config = map[string]any{
-			"theme": mermaidTheme,
-		}
-		sc, err = mermaid.Render(src, opts)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return sc, nil
-}
-
-// RenderSVG renders a Mermaid diagram source to an SVG string.
-// theme should be "light" or "dark". Uses the ELK orthogonal layout by default
-// (with automatic fallback to Mermaid's default layout if needed).
+// RenderSVG renders a Mermaid diagram source to an SVG string using the ELK
+// orthogonal layout by default (with fallback to Mermaid's default layout).
 func (m *MermaidRenderer) RenderSVG(src, theme string) (string, error) {
 	mermaidTheme := "default"
 	if theme == "dark" {
@@ -102,9 +64,26 @@ func (m *MermaidRenderer) RenderSVG(src, theme string) (string, error) {
 	}
 	m.mu.RUnlock()
 
-	sc, err := m.RenderScene(src, theme)
+	opts := mermaid.Options{
+		Fonts: m.fonts,
+		ID:    "mermaid-" + key[:12],
+		Config: map[string]any{
+			"theme":  mermaidTheme,
+			"layout": "elk",
+			"flowchart": map[string]any{
+				"defaultRenderer": "elk",
+				"curve":           "stepAfter",
+			},
+		},
+	}
+
+	sc, err := mermaid.Render(src, opts)
 	if err != nil {
-		return "", err
+		opts.Config = map[string]any{"theme": mermaidTheme}
+		sc, err = mermaid.Render(src, opts)
+		if err != nil {
+			return "", err
+		}
 	}
 
 	svg := sc.SVG()

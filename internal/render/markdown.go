@@ -56,7 +56,7 @@ func (r *MarkdownRenderer) Render(src []byte, theme string) ([]byte, error) {
 	if err := md.Convert(src, &buf, parser.WithContext(ctx)); err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	return transformHTMLAlerts(buf.Bytes()), nil
 }
 
 // ExtractFirstHeading returns the text of the first H1 heading if present.
@@ -123,25 +123,7 @@ func (r *mermaidCodeBlockRenderer) renderFencedCodeBlock(
 	}
 	diagramSrc := strings.TrimSpace(codeBuf.String())
 
-	if r.theme == "dark" {
-		darkSVG, darkErr := r.mermaid.RenderSVG(diagramSrc, "dark")
-		lightSVG, lightErr := r.mermaid.RenderSVG(diagramSrc, "light")
-		if darkErr == nil && lightErr == nil {
-			_, _ = w.WriteString(`<div class="mermaid-diagram mermaid-screen">`)
-			_, _ = w.WriteString(darkSVG)
-			_, _ = w.WriteString("</div>\n")
-			_, _ = w.WriteString(`<div class="mermaid-diagram mermaid-print-only">`)
-			_, _ = w.WriteString(lightSVG)
-			_, _ = w.WriteString("</div>\n")
-			return ast.WalkContinue, nil
-		}
-		if darkErr != nil {
-			writeMermaidError(w, diagramSrc, darkErr)
-			return ast.WalkContinue, nil
-		}
-	}
-
-	svg, err := r.mermaid.RenderSVG(diagramSrc, "light")
+	svg, err := r.mermaid.RenderSVG(diagramSrc, r.theme)
 	if err != nil {
 		writeMermaidError(w, diagramSrc, err)
 		return ast.WalkContinue, nil

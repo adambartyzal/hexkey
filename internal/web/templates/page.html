@@ -10,7 +10,7 @@
 <body>
   <header class="site-header">
     <div class="header-inner">
-      <nav class="header-nav" aria-label="Navigace">
+      <nav class="header-nav" aria-label="Navigation">
         <a class="brand-link" href="/">Hexkey</a>
         {{if not .IsIndex}}
         <span class="nav-sep" aria-hidden="true">/</span>
@@ -54,11 +54,6 @@
       </div>
     </div>
   </header>
-
-  <section class="print-cover" aria-hidden="true">
-    <h1 class="print-cover-title">{{.Title}}</h1>
-    <img class="print-cover-logo" src="/static/logo.png" alt="Logo">
-  </section>
 
   <main class="page-main">
     <article class="markdown-body">

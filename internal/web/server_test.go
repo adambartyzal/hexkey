@@ -95,8 +95,8 @@ func TestIndexAndWikiLinks(t *testing.T) {
 		t.Fatalf("GET /Šablona: status %d, want 200", rec.Code)
 	}
 	body = rec.Body.String()
-	if !strings.Contains(body, `<h1 class="print-cover-title">Šablona</h1>`) {
-		t.Errorf("expected print cover title Šablona")
+	if !strings.Contains(body, `<span class="current-doc">Šablona</span>`) {
+		t.Errorf("expected document title Šablona in header")
 	}
 	if !strings.Contains(body, `id="1-předpříprava"`) {
 		t.Errorf("expected Czech heading anchor id")

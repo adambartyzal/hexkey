@@ -2,38 +2,26 @@ package render
 
 import (
 	"bytes"
-	"context"
-	"crypto/sha256"
 	_ "embed"
-	"encoding/base64"
-	"encoding/hex"
-	"encoding/xml"
 	"fmt"
 	"image"
-	"image/color"
-	"image/draw"
 	_ "image/gif"
 	_ "image/jpeg"
-	"image/png"
-	"io"
+	_ "image/png"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
-	"sync"
 	"unicode/utf8"
 
 	"codeberg.org/go-pdf/fpdf"
-	resvg "github.com/kanrichan/resvg-go"
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
 	extast "github.com/yuin/goldmark/extension/ast"
 	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/text"
-	xdraw "golang.org/x/image/draw"
 )
 
 //go:embed assets/logo.png
@@ -57,259 +45,37 @@ var fontNotoMono []byte
 const (
 	pdfPageW      = 210.0 // A4 width in mm
 	pdfPageH      = 297.0 // A4 height in mm
-	pdfMargin     = 25.0  // Word default 25 mm margins on all 4 sides
+	pdfMargin     = 25.0  // 25 mm margins on all 4 sides
 	pdfContentW   = pdfPageW - 2*pdfMargin
 	pdfMaxImgW    = pdfContentW * 0.80 // 80% of content width = 128 mm
-	pdfMaxImgH    = 95.0               // ~32% of A4 height so 2 images + text fit comfortably on one page
+	pdfMaxImgH    = 95.0               // ~32% of A4 height so 2 images + text fit per page
 	pdfBodyFontPt = 10.5
 	pdfBodyLineH  = 5.4
 )
 
-// PDFRenderer converts Markdown directly into a standardized A4 PDF using fpdf,
-// with a centered title cover page, 25 mm margins, bottom-center page numbers,
-// crisp UTF-8 typography, GFM tables/lists/code, images, browser-grade SVG via resvg,
-// and vector Mermaid diagrams.
+// PDFRenderer converts Markdown into a standardized A4 PDF with a centered cover page,
+// 25 mm margins, bottom-center page numbers, Noto Sans typography, images, SVGs, and Mermaid.
 type PDFRenderer struct {
-	md       *MarkdownRenderer
-	svgMu    sync.Mutex
-	resvgCtx *resvg.Context
-	resvgRen *resvg.Renderer
-	svgCache map[string]cachedPNG
-}
-
-type cachedPNG struct {
-	data []byte
-	w, h int
+	md  *MarkdownRenderer
+	svg *svgRasterizer
 }
 
 // NewPDFRenderer creates a PDFRenderer backed by MarkdownRenderer's Mermaid engine
-// and an embedded pure-Go WASM resvg renderer for Inkscape/CAD SVGs.
+// and an embedded pure-Go WASM resvg rasterizer.
 func NewPDFRenderer(md *MarkdownRenderer) (*PDFRenderer, error) {
-	rctx, err := resvg.NewContext(context.Background())
+	svgR, err := newSVGRasterizer()
 	if err != nil {
-		return nil, fmt.Errorf("init resvg context: %w", err)
+		return nil, err
 	}
-	ren, err := rctx.NewRenderer()
-	if err != nil {
-		_ = rctx.Close()
-		return nil, fmt.Errorf("init resvg renderer: %w", err)
-	}
-	for _, f := range [][]byte{fontNotoRegular, fontNotoBold, fontNotoItalic, fontNotoBoldItalic, fontNotoMono} {
-		_ = ren.LoadFontData(f)
-	}
-	_ = ren.SetFontFamily("Noto Sans")
-	_ = ren.SetDpi(144)
-
-	return &PDFRenderer{
-		md:       md,
-		resvgCtx: rctx,
-		resvgRen: ren,
-		svgCache: make(map[string]cachedPNG),
-	}, nil
+	return &PDFRenderer{md: md, svg: svgR}, nil
 }
 
-// Close releases the resvg WASM runtime resources.
+// Close releases the underlying WASM SVG rasterizer resources.
 func (p *PDFRenderer) Close() error {
-	p.svgMu.Lock()
-	defer p.svgMu.Unlock()
-	if p.resvgRen != nil {
-		_ = p.resvgRen.Close()
-		p.resvgRen = nil
-	}
-	if p.resvgCtx != nil {
-		err := p.resvgCtx.Close()
-		p.resvgCtx = nil
-		return err
+	if p.svg != nil {
+		return p.svg.Close()
 	}
 	return nil
-}
-
-var (
-	reBase64DataURI = regexp.MustCompile(`(data:image/[a-zA-Z0-9.+-]+;base64,)([^"']+)`)
-	reSVGFontFamily = regexp.MustCompile(`font-family="[^"]*"`)
-)
-
-func cleanSVGForResvg(svgBytes []byte) []byte {
-	out := reBase64DataURI.ReplaceAllFunc(svgBytes, func(match []byte) []byte {
-		sub := reBase64DataURI.FindSubmatch(match)
-		if len(sub) < 3 {
-			return match
-		}
-		prefix := sub[1]
-		payload := string(sub[2])
-		payload = strings.ReplaceAll(payload, "&#10;", "")
-		payload = strings.ReplaceAll(payload, "&#13;", "")
-		payload = strings.ReplaceAll(payload, "\n", "")
-		payload = strings.ReplaceAll(payload, "\r", "")
-		payload = strings.ReplaceAll(payload, " ", "")
-		payload = strings.ReplaceAll(payload, "\t", "")
-		res := make([]byte, 0, len(prefix)+len(payload))
-		res = append(res, prefix...)
-		res = append(res, payload...)
-		return res
-	})
-	// Map SVG font-family attributes to our embedded "Noto Sans" so resvg always finds a matching font.
-	out = reSVGFontFamily.ReplaceAll(out, []byte(`font-family="Noto Sans"`))
-	return out
-}
-
-func (p *PDFRenderer) rasterizeSVG(svgBytes []byte, resourcesDir string) ([]byte, int, int, error) {
-	cleaned := cleanSVGForResvg(svgBytes)
-	sum := sha256.Sum256(cleaned)
-	key := hex.EncodeToString(sum[:])
-
-	p.svgMu.Lock()
-	defer p.svgMu.Unlock()
-
-	if c, ok := p.svgCache[key]; ok {
-		return c.data, c.w, c.h, nil
-	}
-	if p.resvgRen == nil {
-		return nil, 0, 0, fmt.Errorf("resvg renderer closed")
-	}
-	if resourcesDir != "" {
-		_ = p.resvgRen.SetResourcesDir(resourcesDir)
-	}
-	pngData, err := p.resvgRen.Render(cleaned)
-	if err != nil {
-		return nil, 0, 0, err
-	}
-
-	// Composite any visible embedded <image data:...> rasters underneath resvg's vector layer,
-	// since resvg-go's WASM build does not decode embedded raster <image> elements.
-	if embedded := extractVisibleSVGImages(cleaned); len(embedded) > 0 {
-		if composited, err := compositeSVGWithRasters(pngData, embedded); err == nil {
-			pngData = composited
-		}
-	}
-
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(pngData))
-	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
-		return nil, 0, 0, fmt.Errorf("decode rendered svg png: %w", err)
-	}
-	p.svgCache[key] = cachedPNG{data: pngData, w: cfg.Width, h: cfg.Height}
-	return pngData, cfg.Width, cfg.Height, nil
-}
-
-type svgEmbeddedImage struct {
-	x, y, w, h float64
-	rawBytes   []byte
-}
-
-func extractVisibleSVGImages(svgBytes []byte) []svgEmbeddedImage {
-	dec := xml.NewDecoder(bytes.NewReader(svgBytes))
-	var hiddenStack []bool
-	var out []svgEmbeddedImage
-
-	isHidden := func(attrs []xml.Attr) bool {
-		for _, a := range attrs {
-			if a.Name.Local == "display" && strings.TrimSpace(a.Value) == "none" {
-				return true
-			}
-			if a.Name.Local == "style" {
-				s := strings.ReplaceAll(strings.ToLower(a.Value), " ", "")
-				if strings.Contains(s, "display:none") {
-					return true
-				}
-			}
-		}
-		return false
-	}
-
-	anyHidden := func() bool {
-		for _, h := range hiddenStack {
-			if h {
-				return true
-			}
-		}
-		return false
-	}
-
-	for {
-		tok, err := dec.Token()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			break
-		}
-		switch el := tok.(type) {
-		case xml.StartElement:
-			hiddenStack = append(hiddenStack, isHidden(el.Attr))
-			if el.Name.Local == "image" && !anyHidden() {
-				var img svgEmbeddedImage
-				var href string
-				for _, a := range el.Attr {
-					switch a.Name.Local {
-					case "x":
-						img.x = parseSVGFloat(a.Value)
-					case "y":
-						img.y = parseSVGFloat(a.Value)
-					case "width":
-						img.w = parseSVGFloat(a.Value)
-					case "height":
-						img.h = parseSVGFloat(a.Value)
-					case "href":
-						href = a.Value
-					}
-				}
-				if idx := strings.Index(href, ";base64,"); idx >= 0 && strings.HasPrefix(href, "data:image/") {
-					b64 := href[idx+len(";base64,"):]
-					if decoded, err := base64.StdEncoding.DecodeString(b64); err == nil {
-						img.rawBytes = decoded
-						out = append(out, img)
-					}
-				}
-			}
-		case xml.EndElement:
-			if len(hiddenStack) > 0 {
-				hiddenStack = hiddenStack[:len(hiddenStack)-1]
-			}
-		}
-	}
-	return out
-}
-
-func parseSVGFloat(s string) float64 {
-	s = strings.TrimSpace(s)
-	s = strings.TrimSuffix(s, "px")
-	v, _ := strconv.ParseFloat(s, 64)
-	return v
-}
-
-func compositeSVGWithRasters(vecPNG []byte, rasters []svgEmbeddedImage) ([]byte, error) {
-	vecImg, err := png.Decode(bytes.NewReader(vecPNG))
-	if err != nil {
-		return nil, err
-	}
-	bounds := vecImg.Bounds()
-	canvas := image.NewRGBA(bounds)
-	draw.Draw(canvas, bounds, image.NewUniform(color.White), image.Point{}, draw.Src)
-
-	for _, r := range rasters {
-		srcImg, _, err := image.Decode(bytes.NewReader(r.rawBytes))
-		if err != nil {
-			continue
-		}
-		w := int(r.w)
-		h := int(r.h)
-		if w <= 0 {
-			w = bounds.Dx()
-		}
-		if h <= 0 {
-			h = bounds.Dy()
-		}
-		dstRect := image.Rect(int(r.x), int(r.y), int(r.x)+w, int(r.y)+h)
-		xdraw.BiLinear.Scale(canvas, dstRect, srcImg, srcImg.Bounds(), draw.Over, nil)
-	}
-
-	draw.Draw(canvas, bounds, vecImg, bounds.Min, draw.Over)
-
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, canvas); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
 }
 
 // RenderPDF converts Markdown source into an A4 PDF document.
@@ -322,11 +88,11 @@ func (p *PDFRenderer) RenderPDF(title string, mdSrc []byte, baseDir string) ([]b
 	doc.SetMargins(pdfMargin, pdfMargin, pdfMargin)
 	doc.SetAutoPageBreak(true, pdfMargin)
 
-	doc.AddUTF8FontFromBytes("GoSans", "", fontNotoRegular)
-	doc.AddUTF8FontFromBytes("GoSans", "B", fontNotoBold)
-	doc.AddUTF8FontFromBytes("GoSans", "I", fontNotoItalic)
-	doc.AddUTF8FontFromBytes("GoSans", "BI", fontNotoBoldItalic)
-	doc.AddUTF8FontFromBytes("GoMono", "", fontNotoMono)
+	doc.AddUTF8FontFromBytes("NotoSans", "", fontNotoRegular)
+	doc.AddUTF8FontFromBytes("NotoSans", "B", fontNotoBold)
+	doc.AddUTF8FontFromBytes("NotoSans", "I", fontNotoItalic)
+	doc.AddUTF8FontFromBytes("NotoSans", "BI", fontNotoBoldItalic)
+	doc.AddUTF8FontFromBytes("NotoMono", "", fontNotoMono)
 
 	// Bottom-center page numbering on pages 2..N (cover page 1 has no number).
 	doc.SetFooterFunc(func() {
@@ -334,15 +100,41 @@ func (p *PDFRenderer) RenderPDF(title string, mdSrc []byte, baseDir string) ([]b
 			return
 		}
 		doc.SetY(-15)
-		doc.SetFont("GoSans", "", 9.5)
+		doc.SetFont("NotoSans", "", 9.5)
 		doc.SetTextColor(87, 96, 106)
 		doc.CellFormat(0, 6, fmt.Sprintf("%d", doc.PageNo()), "", 0, "C", false, 0, "")
 	})
 
-	// Page 1: Blank A4 cover page with manual title + Freebike logo centered vertically & horizontally.
+	drawCoverPage(doc, title)
+
+	// Page 2+: Manual content.
 	doc.AddPage()
-	doc.SetFont("GoSans", "B", 26)
+	w := &pdfWriter{
+		svg:        p.svg,
+		doc:        doc,
+		src:        mdSrc,
+		baseDir:    baseDir,
+		mermaid:    p.md.mermaid,
+		leftEdge:   pdfMargin,
+		rightEdge:  pdfPageW - pdfMargin,
+		anchors:    make(map[string]int),
+		headingIDs: newGitHubIDs(),
+		coverTitle: strings.TrimSpace(title),
+	}
+	w.renderChildren(docNode)
+
+	var out bytes.Buffer
+	if err := doc.Output(&out); err != nil {
+		return nil, fmt.Errorf("generate pdf: %w", err)
+	}
+	return out.Bytes(), nil
+}
+
+func drawCoverPage(doc *fpdf.Fpdf, title string) {
+	doc.AddPage()
+	doc.SetFont("NotoSans", "B", 26)
 	doc.SetTextColor(31, 35, 40)
+
 	const (
 		coverLineH = 12.0
 		logoGap    = 10.0
@@ -371,50 +163,29 @@ func (p *PDFRenderer) RenderPDF(title string, mdSrc []byte, baseDir string) ([]b
 	if logoH > 0 {
 		logoOpts := fpdf.ImageOptions{ImageType: "PNG", ReadDpi: false}
 		doc.RegisterImageOptionsReader("cover_logo", logoOpts, bytes.NewReader(coverLogoPNG))
-		logoX := (pdfPageW - logoW) / 2.0
-		logoY := startY + titleH + logoGap
-		doc.ImageOptions("cover_logo", logoX, logoY, logoW, logoH, false, logoOpts, 0, "")
+		doc.ImageOptions("cover_logo", (pdfPageW-logoW)/2.0, startY+titleH+logoGap, logoW, logoH, false, logoOpts, 0, "")
 	}
-
-	// Page 2+: Manual content.
-	doc.AddPage()
-
-	w := &pdfWriter{
-		pdf:        p,
-		doc:        doc,
-		src:        mdSrc,
-		baseDir:    baseDir,
-		mermaid:    p.md.mermaid,
-		leftEdge:   pdfMargin,
-		rightEdge:  pdfPageW - pdfMargin,
-		anchors:    make(map[string]int),
-		headingIDs: newGitHubIDs(),
-		coverTitle: strings.TrimSpace(title),
-	}
-	w.renderChildren(docNode)
-
-	var out bytes.Buffer
-	if err := doc.Output(&out); err != nil {
-		return nil, fmt.Errorf("generate pdf: %w", err)
-	}
-	return out.Bytes(), nil
 }
 
 type pdfWriter struct {
-	pdf          *PDFRenderer
-	doc          *fpdf.Fpdf
-	src          []byte
-	baseDir      string
-	mermaid      *MermaidRenderer
-	leftEdge     float64
-	rightEdge    float64
-	inQuote      bool
-	imgSeq       int
-	anchors      map[string]int
-	headingIDs   parser.IDs
-	coverTitle   string
-	checkedFirst bool
+	svg           *svgRasterizer
+	doc           *fpdf.Fpdf
+	src           []byte
+	baseDir       string
+	mermaid       *MermaidRenderer
+	leftEdge      float64
+	rightEdge     float64
+	inQuote       bool
+	skipFirstText int
+	imgSeq        int
+	anchors       map[string]int
+	headingIDs    parser.IDs
+	coverTitle    string
+	checkedFirst  bool
 }
+
+func (w *pdfWriter) availWidth() float64      { return w.rightEdge - w.leftEdge }
+func (w *pdfWriter) remainingHeight() float64 { return (pdfPageH - pdfMargin) - w.doc.GetY() }
 
 func (w *pdfWriter) getAnchorLink(slug string) int {
 	key := strings.ToLower(strings.TrimSpace(slug))
@@ -426,16 +197,8 @@ func (w *pdfWriter) getAnchorLink(slug string) int {
 	return id
 }
 
-func (w *pdfWriter) availWidth() float64 {
-	return w.rightEdge - w.leftEdge
-}
-
-func (w *pdfWriter) remainingHeight() float64 {
-	return (pdfPageH - pdfMargin) - w.doc.GetY()
-}
-
 func (w *pdfWriter) setBodyFont(style string) {
-	w.doc.SetFont("GoSans", style, pdfBodyFontPt)
+	w.doc.SetFont("NotoSans", style, pdfBodyFontPt)
 	if w.inQuote {
 		w.doc.SetTextColor(87, 96, 106)
 	} else {
@@ -476,14 +239,26 @@ func (w *pdfWriter) renderBlock(node ast.Node) {
 	}
 }
 
+func headingMetrics(level int) (fontSize, lineH, spaceBefore, spaceAfter float64, underline bool) {
+	switch level {
+	case 1:
+		return 18, 8.5, 6, 3.5, true
+	case 2:
+		return 14, 7.0, 5, 3.0, true
+	case 3:
+		return 12, 6.2, 4, 2.2, false
+	default:
+		return 10.5, 5.5, 3, 1.8, false
+	}
+}
+
 func (w *pdfWriter) renderHeading(n *ast.Heading) {
 	text := cleanHeadingText(w.extractPlainText(n))
 	if text == "" {
 		return
 	}
 
-	// If the very first H1 heading was already used as the cover page title,
-	// consume it so it isn't duplicated at the top of page 2.
+	// Consume the first H1 if it was already used as the cover page title.
 	if !w.checkedFirst {
 		w.checkedFirst = true
 		if n.Level == 1 && strings.EqualFold(text, w.coverTitle) {
@@ -491,22 +266,26 @@ func (w *pdfWriter) renderHeading(n *ast.Heading) {
 		}
 	}
 
-	var fontSize, lineH, spaceBefore, spaceAfter float64
-	var underline bool
-	switch n.Level {
-	case 1:
-		fontSize, lineH, spaceBefore, spaceAfter, underline = 18, 8.5, 6, 3.5, true
-	case 2:
-		fontSize, lineH, spaceBefore, spaceAfter, underline = 14, 7.0, 5, 3.0, true
-	case 3:
-		fontSize, lineH, spaceBefore, spaceAfter = 12, 6.2, 4, 2.2
-	default:
-		fontSize, lineH, spaceBefore, spaceAfter = 10.5, 5.5, 3, 1.8
-	}
+	fontSize, lineH, spaceBefore, spaceAfter, underline := headingMetrics(n.Level)
 
-	// Avoid orphaned headings at the bottom of a page.
+	// Look ahead through any consecutive subheadings AND the first content block
+	// (e.g. a tall image or table right under a heading) so a heading is never
+	// left orphaned at the bottom of a page.
+	neededH := spaceBefore + lineH + spaceAfter
+	var firstContent ast.Node
+	for sib := n.NextSibling(); sib != nil; sib = sib.NextSibling() {
+		if nextH, ok := sib.(*ast.Heading); ok {
+			_, nLineH, nBefore, nAfter, _ := headingMetrics(nextH.Level)
+			neededH += nBefore + nLineH + nAfter
+			continue
+		}
+		firstContent = sib
+		break
+	}
+	neededH += w.minFollowHeight(firstContent)
+
 	if w.doc.GetY() > pdfMargin+2 {
-		if w.remainingHeight() < lineH+spaceBefore+18 {
+		if w.remainingHeight() < neededH {
 			w.doc.AddPage()
 		} else {
 			w.doc.Ln(spaceBefore)
@@ -516,12 +295,10 @@ func (w *pdfWriter) renderHeading(n *ast.Heading) {
 	w.doc.SetLeftMargin(w.leftEdge)
 	w.doc.SetX(w.leftEdge)
 
-	// Register internal PDF link destination for TOC anchor links (e.g. #1-předpříprava).
 	slug := string(w.headingIDs.Generate([]byte(text), ast.KindHeading))
-	linkID := w.getAnchorLink(slug)
-	w.doc.SetLink(linkID, w.doc.GetY(), w.doc.PageNo())
+	w.doc.SetLink(w.getAnchorLink(slug), w.doc.GetY(), w.doc.PageNo())
 
-	w.doc.SetFont("GoSans", "B", fontSize)
+	w.doc.SetFont("NotoSans", "B", fontSize)
 	w.doc.SetTextColor(31, 35, 40)
 	w.doc.MultiCell(w.availWidth(), lineH, sanitizePDFText(text), "", "L", false)
 
@@ -532,14 +309,35 @@ func (w *pdfWriter) renderHeading(n *ast.Heading) {
 		w.doc.Line(w.leftEdge, y, w.rightEdge, y)
 		w.doc.SetY(y + 0.5)
 	}
-
 	w.doc.Ln(spaceAfter)
 }
 
+func (w *pdfWriter) minFollowHeight(node ast.Node) float64 {
+	if node == nil {
+		return 18.0
+	}
+	switch n := node.(type) {
+	case *ast.HTMLBlock:
+		if len(extractImgSrcs(w.extractLines(n))) > 0 {
+			return pdfMaxImgH + 6.0
+		}
+	case *ast.Paragraph:
+		if len(w.collectStandaloneImages(n)) > 0 {
+			return pdfMaxImgH + 6.0
+		}
+	case *ast.FencedCodeBlock:
+		if strings.EqualFold(strings.TrimSpace(string(n.Language(w.src))), "mermaid") {
+			return pdfMaxImgH + 6.0
+		}
+		return 24.0
+	case *extast.Table:
+		return 28.0
+	}
+	return 18.0
+}
+
 func (w *pdfWriter) renderParagraph(node ast.Node, addSpacing bool) {
-	// Check if paragraph contains ONLY raw HTML <img> or Markdown image(s).
-	imgs := w.collectStandaloneImages(node)
-	if len(imgs) > 0 {
+	if imgs := w.collectStandaloneImages(node); len(imgs) > 0 {
 		for _, src := range imgs {
 			w.renderImage(src)
 		}
@@ -559,7 +357,6 @@ func (w *pdfWriter) renderParagraph(node ast.Node, addSpacing bool) {
 	if addSpacing {
 		w.doc.Ln(2.0)
 	}
-
 	for _, src := range trailingImages {
 		w.renderImage(src)
 	}
@@ -590,12 +387,29 @@ func (w *pdfWriter) renderInlineChildren(parent ast.Node, st inlineStyle, traili
 		switch n := child.(type) {
 		case *ast.Text:
 			seg := string(n.Segment.Value(w.src))
+			if w.skipFirstText > 0 {
+				if w.skipFirstText >= len(seg) {
+					w.skipFirstText -= len(seg)
+					seg = ""
+				} else {
+					seg = seg[w.skipFirstText:]
+					w.skipFirstText = 0
+				}
+			}
 			w.writeStyledText(seg, st)
-			if n.HardLineBreak() {
-				w.doc.Ln(pdfBodyLineH)
-				w.doc.SetX(w.leftEdge)
-			} else if n.SoftLineBreak() {
-				w.writeStyledText(" ", st)
+			if seg != "" || w.doc.GetX() > w.leftEdge+0.1 {
+				if n.HardLineBreak() {
+					w.doc.Ln(pdfBodyLineH)
+					w.doc.SetX(w.leftEdge)
+				} else if n.SoftLineBreak() {
+					if w.skipFirstText > 0 {
+						w.skipFirstText--
+					} else {
+						w.writeStyledText(" ", st)
+					}
+				}
+			} else if n.SoftLineBreak() && w.skipFirstText > 0 {
+				w.skipFirstText--
 			}
 		case *ast.String:
 			w.writeStyledText(string(n.Value), st)
@@ -610,10 +424,9 @@ func (w *pdfWriter) renderInlineChildren(parent ast.Node, st inlineStyle, traili
 		case *extast.Strikethrough:
 			w.renderInlineChildren(n, st, trailingImages)
 		case *ast.CodeSpan:
-			codeText := sanitizePDFText(w.extractPlainText(n))
-			w.doc.SetFont("GoMono", "", 9.2)
+			w.doc.SetFont("NotoMono", "", 9.2)
 			w.doc.SetTextColor(31, 35, 40)
-			w.doc.Write(pdfBodyLineH, codeText)
+			w.doc.Write(pdfBodyLineH, sanitizePDFText(w.extractPlainText(n)))
 			w.setBodyFont(st.fpdfStyle())
 		case *ast.Link:
 			next := st
@@ -638,8 +451,7 @@ func (w *pdfWriter) renderInlineChildren(parent ast.Node, st inlineStyle, traili
 		case *ast.Image:
 			*trailingImages = append(*trailingImages, string(n.Destination))
 		case *ast.RawHTML:
-			raw := w.extractRawHTML(n)
-			for _, src := range extractImgSrcs(raw) {
+			for _, src := range extractImgSrcs(w.extractRawHTML(n)) {
 				*trailingImages = append(*trailingImages, src)
 			}
 		case *extast.TaskCheckBox:
@@ -659,7 +471,7 @@ func (w *pdfWriter) writeStyledText(s string, st inlineStyle) {
 	if s == "" {
 		return
 	}
-	w.doc.SetFont("GoSans", st.fpdfStyle(), pdfBodyFontPt)
+	w.doc.SetFont("NotoSans", st.fpdfStyle(), pdfBodyFontPt)
 	switch {
 	case st.link != "":
 		w.doc.SetTextColor(9, 105, 218)
@@ -694,30 +506,20 @@ func (w *pdfWriter) renderList(list *ast.List, depth int) {
 			continue
 		}
 
-		// Ensure at least one line fits before starting list item.
 		if w.remainingHeight() < pdfBodyLineH+2 {
 			w.doc.AddPage()
 		}
 
+		marker := "•"
+		if list.IsOrdered() {
+			marker = fmt.Sprintf("%d.", itemNum)
+			itemNum++
+		}
+
 		y := w.doc.GetY()
 		w.setBodyFont("")
-		if list.IsOrdered() {
-			marker := fmt.Sprintf("%d.", itemNum)
-			itemNum++
-			w.doc.SetXY(bulletX, y)
-			w.doc.CellFormat(indent-1.5, pdfBodyLineH, marker, "", 0, "L", false, 0, "")
-		} else {
-			cx := bulletX + 1.4
-			cy := y + pdfBodyLineH/2.0
-			w.doc.SetDrawColor(31, 35, 40)
-			w.doc.SetFillColor(31, 35, 40)
-			w.doc.SetLineWidth(0.28)
-			if depth%2 == 0 {
-				w.doc.Circle(cx, cy, 0.7, "F")
-			} else {
-				w.doc.Circle(cx, cy, 0.7, "D")
-			}
-		}
+		w.doc.SetXY(bulletX, y)
+		w.doc.CellFormat(indent-1.5, pdfBodyLineH, marker, "", 0, "L", false, 0, "")
 
 		w.leftEdge = contentLeft
 		w.doc.SetLeftMargin(contentLeft)
@@ -740,61 +542,88 @@ func (w *pdfWriter) renderList(list *ast.List, depth int) {
 	}
 }
 
+func (w *pdfWriter) detectAlert(bq *ast.Blockquote) (alertSpec, int, bool) {
+	firstPara, ok := bq.FirstChild().(*ast.Paragraph)
+	if !ok {
+		return alertSpec{}, 0, false
+	}
+	return parseAlertPrefix(w.extractPlainText(firstPara))
+}
+
+func (w *pdfWriter) drawAlertHeader(alert alertSpec, startY float64) {
+	titleX := w.leftEdge
+	if w.svg != nil {
+		if iconPNG, _, _, err := w.svg.renderPNG(alert.iconSVG(), ""); err == nil {
+			const iconSize = 3.8
+			opts := fpdf.ImageOptions{ImageType: "PNG", ReadDpi: false}
+			iconName := "alert_icon_" + alert.Key
+			w.doc.RegisterImageOptionsReader(iconName, opts, bytes.NewReader(iconPNG))
+			w.doc.ImageOptions(iconName, w.leftEdge, startY+0.7, iconSize, iconSize, false, opts, 0, "")
+			titleX = w.leftEdge + iconSize + 1.6
+		}
+	}
+	w.doc.SetXY(titleX, startY)
+	w.doc.SetFont("NotoSans", "B", pdfBodyFontPt)
+	w.doc.SetTextColor(alert.R, alert.G, alert.B)
+	w.doc.CellFormat(w.rightEdge-titleX, pdfBodyLineH, alert.Label, "", 1, "L", false, 0, "")
+	w.doc.Ln(1.0)
+}
+
 func (w *pdfWriter) renderBlockquote(bq *ast.Blockquote) {
-	prevLeft := w.leftEdge
-	prevQuote := w.inQuote
+	prevLeft, prevQuote := w.leftEdge, w.inQuote
+	alert, stripN, isAlert := w.detectAlert(bq)
 
 	barX := prevLeft + 1.5
 	w.leftEdge = prevLeft + 6.0
-	w.inQuote = true
 	w.doc.SetLeftMargin(w.leftEdge)
 
-	startPage := w.doc.PageNo()
-	startY := w.doc.GetY()
+	if isAlert {
+		if w.remainingHeight() < 20 {
+			w.doc.AddPage()
+		}
+		w.inQuote = false
+		w.skipFirstText = stripN
+	} else {
+		w.inQuote = true
+	}
+
+	startPage, startY := w.doc.PageNo(), w.doc.GetY()
+	if isAlert {
+		w.drawAlertHeader(alert, startY)
+	}
 
 	w.renderChildren(bq)
-
-	endPage := w.doc.PageNo()
-	endY := w.doc.GetY()
+	w.skipFirstText = 0
+	endPage, endY := w.doc.PageNo(), w.doc.GetY()
 
 	if startPage == endPage && endY > startY {
-		w.doc.SetDrawColor(208, 215, 222)
-		w.doc.SetLineWidth(0.9)
+		if isAlert {
+			w.doc.SetDrawColor(alert.R, alert.G, alert.B)
+			w.doc.SetLineWidth(1.1)
+		} else {
+			w.doc.SetDrawColor(208, 215, 222)
+			w.doc.SetLineWidth(0.9)
+		}
 		w.doc.Line(barX, startY, barX, endY-1.5)
 	}
 
-	w.leftEdge = prevLeft
-	w.inQuote = prevQuote
+	w.leftEdge, w.inQuote = prevLeft, prevQuote
 	w.doc.SetLeftMargin(prevLeft)
 	w.doc.Ln(1.5)
 }
 
 func (w *pdfWriter) renderFencedCodeBlock(n *ast.FencedCodeBlock) {
 	lang := strings.ToLower(strings.TrimSpace(string(n.Language(w.src))))
-	var buf bytes.Buffer
-	lines := n.Lines()
-	for i := 0; i < lines.Len(); i++ {
-		seg := lines.At(i)
-		buf.Write(seg.Value(w.src))
-	}
-	code := strings.TrimRight(buf.String(), "\n")
-
+	code := strings.TrimRight(w.extractLines(n), "\n")
 	if lang == "mermaid" {
 		w.renderMermaidDiagram(code)
 		return
 	}
-
 	w.drawCodeBox(code)
 }
 
 func (w *pdfWriter) renderCodeBlock(n *ast.CodeBlock) {
-	var buf bytes.Buffer
-	lines := n.Lines()
-	for i := 0; i < lines.Len(); i++ {
-		seg := lines.At(i)
-		buf.Write(seg.Value(w.src))
-	}
-	w.drawCodeBox(strings.TrimRight(buf.String(), "\n"))
+	w.drawCodeBox(strings.TrimRight(w.extractLines(n), "\n"))
 }
 
 func (w *pdfWriter) drawCodeBox(code string) {
@@ -806,7 +635,7 @@ func (w *pdfWriter) drawCodeBox(code string) {
 		codePt   = 8.5
 		codeLine = 4.2
 	)
-	w.doc.SetFont("GoMono", "", codePt)
+	w.doc.SetFont("NotoMono", "", codePt)
 	innerW := w.availWidth() - 2*pad
 
 	var wrapped []string
@@ -823,16 +652,14 @@ func (w *pdfWriter) drawCodeBox(code string) {
 		w.doc.AddPage()
 	}
 
-	x := w.leftEdge
-	y := w.doc.GetY()
-	boxW := w.availWidth()
+	x, y := w.leftEdge, w.doc.GetY()
+	w.doc.SetTextColor(31, 35, 40)
 
 	if boxH <= w.remainingHeight() {
 		w.doc.SetFillColor(246, 248, 250)
 		w.doc.SetDrawColor(216, 222, 228)
 		w.doc.SetLineWidth(0.25)
-		w.doc.RoundedRect(x, y, boxW, boxH, 1.5, "1234", "FD")
-		w.doc.SetTextColor(31, 35, 40)
+		w.doc.RoundedRect(x, y, w.availWidth(), boxH, 1.5, "1234", "FD")
 		w.doc.SetXY(x+pad, y+pad)
 		for _, ln := range wrapped {
 			w.doc.SetX(x + pad)
@@ -842,8 +669,6 @@ func (w *pdfWriter) drawCodeBox(code string) {
 		return
 	}
 
-	// Very long code block: print line by line across pages.
-	w.doc.SetTextColor(31, 35, 40)
 	for _, ln := range wrapped {
 		w.doc.SetX(x + pad)
 		w.doc.CellFormat(innerW, codeLine, ln, "", 1, "L", false, 0, "")
@@ -860,23 +685,79 @@ func (w *pdfWriter) renderHR() {
 }
 
 func (w *pdfWriter) renderHTMLBlock(n *ast.HTMLBlock) {
-	var buf bytes.Buffer
-	lines := n.Lines()
-	for i := 0; i < lines.Len(); i++ {
-		seg := lines.At(i)
-		buf.Write(seg.Value(w.src))
-	}
-	for _, src := range extractImgSrcs(buf.String()) {
+	for _, src := range extractImgSrcs(w.extractLines(n)) {
 		w.renderImage(src)
 	}
 }
 
-func (w *pdfWriter) renderTable(tbl *extast.Table) {
-	type tableRow struct {
-		isHeader bool
-		cells    []string
+type pdfTableRow struct {
+	isHeader bool
+	cells    []string
+}
+
+func (w *pdfWriter) computeTableColWidths(rows []pdfTableRow, numCols int, cellPadX, tablePt float64) []float64 {
+	avail := w.availWidth()
+	maxMinCap := avail * 0.35
+	minW := make([]float64, numCols)
+	prefW := make([]float64, numCols)
+
+	w.doc.SetFont("NotoSans", "B", tablePt)
+	for _, r := range rows {
+		for i, c := range r.cells {
+			clean := sanitizePDFText(c)
+			if full := w.doc.GetStringWidth(clean) + 2*cellPadX + 2; full > prefW[i] {
+				prefW[i] = full
+			}
+			for _, word := range strings.Fields(clean) {
+				ww := w.doc.GetStringWidth(word) + 2*cellPadX + 2
+				if ww > maxMinCap {
+					ww = maxMinCap
+				}
+				if ww > minW[i] {
+					minW[i] = ww
+				}
+			}
+		}
 	}
-	var rows []tableRow
+
+	sumMin, sumPref := 0.0, 0.0
+	for i := 0; i < numCols; i++ {
+		if minW[i] < 14 {
+			minW[i] = 14
+		}
+		if prefW[i] < minW[i] {
+			prefW[i] = minW[i]
+		}
+		if prefW[i] > avail {
+			prefW[i] = avail
+		}
+		sumMin += minW[i]
+		sumPref += prefW[i]
+	}
+
+	colW := make([]float64, numCols)
+	switch {
+	case sumMin >= avail:
+		for i := 0; i < numCols; i++ {
+			colW[i] = (minW[i] / sumMin) * avail
+		}
+	case sumPref <= avail:
+		extra := avail - sumPref
+		for i := 0; i < numCols; i++ {
+			colW[i] = prefW[i] + extra*(prefW[i]/sumPref)
+		}
+	default:
+		extra := avail - sumMin
+		sumWant := sumPref - sumMin
+		for i := 0; i < numCols; i++ {
+			colW[i] = minW[i] + extra*((prefW[i]-minW[i])/sumWant)
+		}
+	}
+	return colW
+}
+
+func (w *pdfWriter) renderTable(tbl *extast.Table) {
+	var rows []pdfTableRow
 	numCols := 0
 
 	for child := tbl.FirstChild(); child != nil; child = child.NextSibling() {
@@ -889,7 +770,6 @@ func (w *pdfWriter) renderTable(tbl *extast.Table) {
 		default:
 			continue
 		}
-
 		var cells []string
 		for cell := child.FirstChild(); cell != nil; cell = cell.NextSibling() {
 			cells = append(cells, strings.TrimSpace(w.extractPlainText(cell)))
@@ -897,7 +777,7 @@ func (w *pdfWriter) renderTable(tbl *extast.Table) {
 		if len(cells) > numCols {
 			numCols = len(cells)
 		}
-		rows = append(rows, tableRow{isHeader: isHeader, cells: cells})
+		rows = append(rows, pdfTableRow{isHeader: isHeader, cells: cells})
 	}
 	if numCols == 0 || len(rows) == 0 {
 		return
@@ -910,42 +790,15 @@ func (w *pdfWriter) renderTable(tbl *extast.Table) {
 		tableLine = 4.8
 	)
 
-	// Measure max natural width per column to distribute space proportionally.
-	w.doc.SetFont("GoSans", "B", tablePt)
-	colMax := make([]float64, numCols)
-	for _, r := range rows {
-		for i, c := range r.cells {
-			cw := w.doc.GetStringWidth(c) + 2*cellPadX + 2
-			if cw > colMax[i] {
-				colMax[i] = cw
-			}
-		}
-	}
+	colW := w.computeTableColWidths(rows, numCols, cellPadX, tablePt)
 
-	totalAvail := w.availWidth()
-	sumMax := 0.0
-	for _, m := range colMax {
-		if m < 16 {
-			m = 16
-		}
-		sumMax += m
-	}
-	colW := make([]float64, numCols)
-	for i, m := range colMax {
-		if m < 16 {
-			m = 16
-		}
-		colW[i] = (m / sumMax) * totalAvail
-	}
-
-	drawRow := func(r tableRow, rowIdx int) {
+	for idx, r := range rows {
 		style := ""
 		if r.isHeader {
 			style = "B"
 		}
-		w.doc.SetFont("GoSans", style, tablePt)
+		w.doc.SetFont("NotoSans", style, tablePt)
 
-		// Wrap each cell and find max row height.
 		wrappedCells := make([][]string, numCols)
 		maxLines := 1
 		for i := 0; i < numCols; i++ {
@@ -957,12 +810,7 @@ func (w *pdfWriter) renderTable(tbl *extast.Table) {
 			if inner < 6 {
 				inner = 6
 			}
-			lines := wrapUTF8(w.doc, txt, inner)
-			if len(lines) == 0 {
-				wrappedCells[i] = []string{""}
-			} else {
-				wrappedCells[i] = lines
-			}
+			wrappedCells[i] = wrapUTF8(w.doc, txt, inner)
 			if len(wrappedCells[i]) > maxLines {
 				maxLines = len(wrappedCells[i])
 			}
@@ -973,21 +821,18 @@ func (w *pdfWriter) renderTable(tbl *extast.Table) {
 			w.doc.AddPage()
 		}
 
-		y := w.doc.GetY()
-		x := w.leftEdge
-
+		y, x := w.doc.GetY(), w.leftEdge
 		w.doc.SetDrawColor(208, 215, 222)
 		w.doc.SetLineWidth(0.25)
 		w.doc.SetTextColor(31, 35, 40)
 
 		for i := 0; i < numCols; i++ {
-			if r.isHeader || rowIdx%2 == 1 {
+			if r.isHeader || idx%2 == 1 {
 				w.doc.SetFillColor(246, 248, 250)
 				w.doc.Rect(x, y, colW[i], rowH, "FD")
 			} else {
 				w.doc.Rect(x, y, colW[i], rowH, "D")
 			}
-
 			for li, lineTxt := range wrappedCells[i] {
 				w.doc.SetXY(x+cellPadX, y+cellPadY+float64(li)*tableLine)
 				w.doc.CellFormat(colW[i]-2*cellPadX, tableLine, lineTxt, "", 0, "L", false, 0, "")
@@ -995,10 +840,6 @@ func (w *pdfWriter) renderTable(tbl *extast.Table) {
 			x += colW[i]
 		}
 		w.doc.SetY(y + rowH)
-	}
-
-	for idx, r := range rows {
-		drawRow(r, idx)
 	}
 	w.doc.Ln(3.0)
 }
@@ -1008,7 +849,6 @@ func (w *pdfWriter) renderImage(rawSrc string) {
 	if src == "" || strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
 		return
 	}
-
 	cleanRel := filepath.Clean(strings.TrimPrefix(src, "./"))
 	if strings.HasPrefix(cleanRel, "..") {
 		return
@@ -1020,57 +860,64 @@ func (w *pdfWriter) renderImage(rawSrc string) {
 		return
 	}
 
-	ext := strings.ToLower(filepath.Ext(fullPath))
 	var imgType string
 	var imgW, imgH int
 
-	switch ext {
+	switch strings.ToLower(filepath.Ext(fullPath)) {
 	case ".svg":
-		pngData, pw, ph, err := w.pdf.rasterizeSVG(data, filepath.Dir(fullPath))
+		pngData, pw, ph, err := w.svg.renderPNG(data, filepath.Dir(fullPath))
 		if err != nil {
 			return
 		}
-		data = pngData
-		imgType = "PNG"
-		imgW, imgH = pw, ph
-	case ".png":
-		cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+		data, imgType, imgW, imgH = pngData, "PNG", pw, ph
+	case ".png", ".jpg", ".jpeg", ".gif":
+		cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 		if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
 			return
 		}
-		imgType = "PNG"
-		imgW, imgH = cfg.Width, cfg.Height
-	case ".jpg", ".jpeg":
-		cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
-		if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
-			return
+		imgType = strings.ToUpper(format)
+		if imgType == "JPEG" {
+			imgType = "JPG"
 		}
-		imgType = "JPG"
-		imgW, imgH = cfg.Width, cfg.Height
-	case ".gif":
-		cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
-		if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
-			return
-		}
-		imgType = "GIF"
 		imgW, imgH = cfg.Width, cfg.Height
 	default:
 		return
 	}
 
-	// Sizing rule: 80% of content width, unless taller than 40% of A4 page height.
-	aspect := float64(imgH) / float64(imgW)
-	drawW := pdfMaxImgW
-	if drawW > w.availWidth() {
-		drawW = w.availWidth()
+	maxW := pdfMaxImgW
+	if maxW > w.availWidth() {
+		maxW = w.availWidth()
 	}
+	w.placeImage(data, imgType, imgW, imgH, maxW, pdfMaxImgH)
+}
+
+func (w *pdfWriter) renderMermaidDiagram(src string) {
+	if w.mermaid == nil {
+		w.drawCodeBox(src)
+		return
+	}
+	svg, err := w.mermaid.RenderSVG(src, "light")
+	if err != nil || svg == "" {
+		w.drawCodeBox(src)
+		return
+	}
+	pngData, imgW, imgH, err := w.svg.renderPNG([]byte(svg), "")
+	if err != nil || imgW <= 0 || imgH <= 0 {
+		w.drawCodeBox(src)
+		return
+	}
+	w.placeImage(pngData, "PNG", imgW, imgH, w.availWidth(), pdfPageH-2*pdfMargin-8.0)
+}
+
+func (w *pdfWriter) placeImage(data []byte, imgType string, imgW, imgH int, maxW, maxH float64) {
+	aspect := float64(imgH) / float64(imgW)
+	drawW := maxW
 	drawH := drawW * aspect
-	if drawH > pdfMaxImgH {
-		drawH = pdfMaxImgH
+	if drawH > maxH {
+		drawH = maxH
 		drawW = drawH / aspect
 	}
 
-	// Never split an image across pages.
 	if w.remainingHeight() < drawH+4 {
 		w.doc.AddPage()
 	}
@@ -1086,75 +933,36 @@ func (w *pdfWriter) renderImage(rawSrc string) {
 	w.doc.SetY(y + drawH + 3.5)
 }
 
-// renderMermaidDiagram renders a Mermaid diagram via mermaid-go -> resvg-go PNG
-// so nodes, edges, markers, and text match the web view 1:1.
-func (w *pdfWriter) renderMermaidDiagram(src string) {
-	if w.mermaid == nil {
-		w.drawCodeBox(src)
-		return
-	}
-	svg, err := w.mermaid.RenderSVG(src, "light")
-	if err != nil || svg == "" {
-		w.drawCodeBox(src)
-		return
-	}
-
-	pngData, imgW, imgH, err := w.pdf.rasterizeSVG([]byte(svg), "")
-	if err != nil || imgW <= 0 || imgH <= 0 {
-		w.drawCodeBox(src)
-		return
-	}
-
-	aspect := float64(imgH) / float64(imgW)
-	maxW := w.availWidth()
-	maxH := pdfPageH - 2*pdfMargin - 8.0
-
-	drawW := maxW
-	drawH := drawW * aspect
-	if drawH > maxH {
-		drawH = maxH
-		drawW = drawH / aspect
-	}
-
-	if w.remainingHeight() < drawH+4 {
-		w.doc.AddPage()
-	}
-
-	w.imgSeq++
-	imgName := fmt.Sprintf("mermaid_%d", w.imgSeq)
-	opts := fpdf.ImageOptions{ImageType: "PNG", ReadDpi: false}
-	w.doc.RegisterImageOptionsReader(imgName, opts, bytes.NewReader(pngData))
-
-	x := w.leftEdge + (w.availWidth()-drawW)/2.0
-	y := w.doc.GetY() + 1.5
-	w.doc.ImageOptions(imgName, x, y, drawW, drawH, false, opts, 0, "")
-	w.doc.SetY(y + drawH + 3.5)
-}
-
 // Helpers
 
 var reImgSrc = regexp.MustCompile(`(?i)<img\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')`)
 
 func extractImgSrcs(rawHTML string) []string {
-	matches := reImgSrc.FindAllStringSubmatch(rawHTML, -1)
 	var srcs []string
-	for _, m := range matches {
-		if len(m) >= 3 {
-			if m[1] != "" {
-				srcs = append(srcs, m[1])
-			} else if m[2] != "" {
-				srcs = append(srcs, m[2])
-			}
+	for _, m := range reImgSrc.FindAllStringSubmatch(rawHTML, -1) {
+		if m[1] != "" {
+			srcs = append(srcs, m[1])
+		} else if m[2] != "" {
+			srcs = append(srcs, m[2])
 		}
 	}
 	return srcs
 }
 
+func (w *pdfWriter) extractLines(n ast.Node) string {
+	var buf bytes.Buffer
+	lines := n.Lines()
+	for i := 0; i < lines.Len(); i++ {
+		seg := lines.At(i)
+		buf.Write(seg.Value(w.src))
+	}
+	return buf.String()
+}
+
 func (w *pdfWriter) extractRawHTML(n *ast.RawHTML) string {
 	var buf bytes.Buffer
-	segs := n.Segments
-	for i := 0; i < segs.Len(); i++ {
-		seg := segs.At(i)
+	for i := 0; i < n.Segments.Len(); i++ {
+		seg := n.Segments.At(i)
 		buf.Write(seg.Value(w.src))
 	}
 	return buf.String()
@@ -1210,8 +1018,6 @@ func cleanHeadingText(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// sanitizePDFText strips invalid UTF-8 bytes and non-BMP runes (> U+FFFF, e.g. 4-byte emojis)
-// that cause fpdf's utf8toutf16 encoder to panic.
 func sanitizePDFText(s string) string {
 	if s == "" {
 		return ""
@@ -1221,15 +1027,10 @@ func sanitizePDFText(s string) string {
 	for len(s) > 0 {
 		r, size := utf8.DecodeRuneInString(s)
 		s = s[size:]
-		if r == utf8.RuneError && size == 1 {
-			continue
-		}
-		if r == '\uFE0F' || r == '\u200D' {
-			// Variation selector / zero-width joiner
+		if (r == utf8.RuneError && size == 1) || r == '\uFE0F' || r == '\u200D' {
 			continue
 		}
 		if r > 0xFFFF {
-			// Replace common 4-byte emoji with readable ASCII equivalents.
 			switch r {
 			case '✅':
 				b.WriteString("[OK]")
@@ -1237,8 +1038,6 @@ func sanitizePDFText(s string) string {
 				b.WriteString("[X]")
 			case '⚠':
 				b.WriteString("[!]")
-			default:
-				// Omit unsupported astral-plane emoji.
 			}
 			continue
 		}
@@ -1247,8 +1046,6 @@ func sanitizePDFText(s string) string {
 	return b.String()
 }
 
-// wrapUTF8 wraps text to fit within maxW mm using rune-safe boundaries (unlike fpdf.SplitLines,
-// which can slice multi-byte UTF-8 sequences in narrow table cells and crash utf8toutf16).
 func wrapUTF8(doc *fpdf.Fpdf, s string, maxW float64) []string {
 	s = strings.TrimRight(s, " \t")
 	if s == "" {
@@ -1260,7 +1057,6 @@ func wrapUTF8(doc *fpdf.Fpdf, s string, maxW float64) []string {
 
 	var lines []string
 	var cur strings.Builder
-
 	flush := func() {
 		lines = append(lines, cur.String())
 		cur.Reset()
@@ -1283,28 +1079,20 @@ func wrapUTF8(doc *fpdf.Fpdf, s string, maxW float64) []string {
 			cur.WriteString(word)
 			continue
 		}
-
-		// Flush current line first if non-empty.
 		if cur.Len() > 0 {
 			flush()
 		}
-
-		// If the single word fits on a fresh line, put it there.
 		if doc.GetStringWidth(word) <= maxW {
 			cur.WriteString(word)
 			continue
 		}
-
-		// Break long word cleanly on rune boundaries.
 		for _, r := range word {
-			next := cur.String() + string(r)
-			if cur.Len() > 0 && doc.GetStringWidth(next) > maxW {
+			if cur.Len() > 0 && doc.GetStringWidth(cur.String()+string(r)) > maxW {
 				flush()
 			}
 			cur.WriteRune(r)
 		}
 	}
-
 	if cur.Len() > 0 {
 		flush()
 	}

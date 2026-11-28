@@ -73,8 +73,8 @@ func TestMermaidRenderLightAndDark(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Render dark: %v", err)
 	}
-	if !strings.Contains(string(darkHTML), "mermaid-screen") || !strings.Contains(string(darkHTML), "mermaid-print-only") {
-		t.Fatalf("expected both screen dark SVG and print-only light SVG in dark mode:\n%s", darkHTML)
+	if !strings.Contains(string(darkHTML), "<svg") {
+		t.Fatalf("expected SVG in dark mode output:\n%s", darkHTML)
 	}
 }
 
@@ -87,5 +87,31 @@ func TestExtractFirstHeading(t *testing.T) {
 	srcWithComment := []byte("# Obsah <!-- omit in toc -->\n")
 	if got := ExtractFirstHeading(srcWithComment); got != "Obsah" {
 		t.Errorf("got %q, want %q", got, "Obsah")
+	}
+}
+
+func TestGitHubAlertsHTML(t *testing.T) {
+	r, err := NewMarkdownRenderer()
+	if err != nil {
+		t.Fatalf("NewMarkdownRenderer: %v", err)
+	}
+
+	src := []byte("> [!IMPORTANT]\n> Pouze pro servis.\n\n> [!WARNING] Nebezpečné napětí.\n")
+	out, err := r.Render(src, "light")
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	html := string(out)
+	for _, want := range []string{
+		`class="markdown-alert markdown-alert-important"`,
+		`Important</p>`,
+		`Pouze pro servis.`,
+		`class="markdown-alert markdown-alert-warning"`,
+		`Warning</p>`,
+		`Nebezpečné napětí.`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("expected %q in alert HTML:\n%s", want, html)
+		}
 	}
 }
