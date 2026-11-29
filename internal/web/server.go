@@ -11,12 +11,17 @@ import (
 	"io/fs"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 
+	"hexkey/internal/auth"
+	"hexkey/internal/gitsync"
 	"hexkey/internal/render"
+	"hexkey/internal/store"
 )
 
 //go:embed templates/*.html static/style.css static/favicon.svg
@@ -31,28 +36,50 @@ var blockedExtensions = map[string]bool{
 	".exe": true, ".bat": true, ".ps1": true,
 }
 
-// Server serves rendered Markdown pages, PDF exports, and static assets from a content directory.
+// Config configures the Hexkey HTTP server. Store, Auth, and Syncer are optional;
+// when Store is nil, Hexkey runs in open (no-login) mode.
+type Config struct {
+	ContentDir string
+	SiteName   string
+	Renderer   *render.MarkdownRenderer
+	PDF        *render.PDFRenderer
+	Store      *store.Store
+	Auth       *auth.Manager
+	Syncer     *gitsync.Syncer
+}
+
+// Server serves rendered Markdown pages, PDF exports, static assets, and optional auth/admin UI.
 type Server struct {
 	contentDir string
 	siteName   string
+	rootMu     sync.RWMutex
 	root       *os.Root
 	renderer   *render.MarkdownRenderer
 	pdf        *render.PDFRenderer
+	store      *store.Store
+	auth       *auth.Manager
+	syncer     *gitsync.Syncer
 	pageTmpl   *template.Template
 	errorTmpl  *template.Template
+	loginTmpl  *template.Template
+	adminTmpl  *template.Template
 	styleCSS   []byte
 	faviconSVG []byte
 	styleHash  string
 	mux        *http.ServeMux
 }
 
-// NewServer creates a new HTTP Server rooted at contentDir.
-func NewServer(contentDir, siteName string, renderer *render.MarkdownRenderer, pdfRenderer *render.PDFRenderer) (*Server, error) {
-	if strings.TrimSpace(siteName) == "" {
+// NewServer creates a new HTTP Server from Config.
+func NewServer(cfg Config) (*Server, error) {
+	siteName := strings.TrimSpace(cfg.SiteName)
+	if siteName == "" {
 		siteName = "Hexkey"
 	}
-	absDir, err := filepath.Abs(contentDir)
+	absDir, err := filepath.Abs(cfg.ContentDir)
 	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(absDir, 0o755); err != nil {
 		return nil, err
 	}
 	root, err := os.OpenRoot(absDir)
@@ -60,16 +87,30 @@ func NewServer(contentDir, siteName string, renderer *render.MarkdownRenderer, p
 		return nil, err
 	}
 
-	pageTmpl, err := template.ParseFS(assetsFS, "templates/page.html")
+	parseTmpl := func(name string) (*template.Template, error) {
+		return template.ParseFS(assetsFS, "templates/"+name)
+	}
+	pageTmpl, err := parseTmpl("page.html")
 	if err != nil {
 		root.Close()
 		return nil, err
 	}
-	errorTmpl, err := template.ParseFS(assetsFS, "templates/error.html")
+	errorTmpl, err := parseTmpl("error.html")
 	if err != nil {
 		root.Close()
 		return nil, err
 	}
+	loginTmpl, err := parseTmpl("login.html")
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
+	adminTmpl, err := parseTmpl("admin.html")
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
+
 	styleCSS, err := assetsFS.ReadFile("static/style.css")
 	if err != nil {
 		root.Close()
@@ -86,20 +127,39 @@ func NewServer(contentDir, siteName string, renderer *render.MarkdownRenderer, p
 		contentDir: absDir,
 		siteName:   siteName,
 		root:       root,
-		renderer:   renderer,
-		pdf:        pdfRenderer,
+		renderer:   cfg.Renderer,
+		pdf:        cfg.PDF,
+		store:      cfg.Store,
+		auth:       cfg.Auth,
+		syncer:     cfg.Syncer,
 		pageTmpl:   pageTmpl,
 		errorTmpl:  errorTmpl,
+		loginTmpl:  loginTmpl,
+		adminTmpl:  adminTmpl,
 		styleCSS:   styleCSS,
 		faviconSVG: faviconSVG,
 		styleHash:  hex.EncodeToString(sum[:4]),
 		mux:        http.NewServeMux(),
 	}
 
+	// Public assets & theme toggle
 	s.mux.HandleFunc("GET /static/style.css", s.handleStyleCSS)
 	s.mux.HandleFunc("GET /favicon.svg", s.handleFavicon)
 	s.mux.HandleFunc("GET /favicon.ico", s.handleFavicon)
 	s.mux.HandleFunc("POST /theme", s.handleTheme)
+
+	// Auth & Admin routes
+	s.mux.HandleFunc("GET /login", s.handleLoginGet)
+	s.mux.HandleFunc("POST /login", s.handleLoginPost)
+	s.mux.HandleFunc("POST /logout", s.handleLogout)
+	s.mux.HandleFunc("GET /admin", s.handleAdminGet)
+	s.mux.HandleFunc("POST /admin/users/create", s.handleAdminUserCreate)
+	s.mux.HandleFunc("POST /admin/users/password", s.handleAdminUserPassword)
+	s.mux.HandleFunc("POST /admin/users/delete", s.handleAdminUserDelete)
+	s.mux.HandleFunc("POST /admin/users/docs", s.handleAdminUserDocs)
+	s.mux.HandleFunc("POST /admin/git/sync", s.handleAdminGitSync)
+
+	// Content & PDF routes
 	s.mux.HandleFunc("GET /pdf/{path...}", s.handlePDF)
 	s.mux.HandleFunc("GET /", s.handleContent)
 
@@ -108,8 +168,27 @@ func NewServer(contentDir, siteName string, renderer *render.MarkdownRenderer, p
 
 // Close releases the underlying content directory handle.
 func (s *Server) Close() error {
+	s.rootMu.Lock()
+	defer s.rootMu.Unlock()
 	if s.root != nil {
-		return s.root.Close()
+		err := s.root.Close()
+		s.root = nil
+		return err
+	}
+	return nil
+}
+
+func (s *Server) reopenRoot() error {
+	newRoot, err := os.OpenRoot(s.contentDir)
+	if err != nil {
+		return err
+	}
+	s.rootMu.Lock()
+	old := s.root
+	s.root = newRoot
+	s.rootMu.Unlock()
+	if old != nil {
+		_ = old.Close()
 	}
 	return nil
 }
@@ -117,6 +196,33 @@ func (s *Server) Close() error {
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) currentUser(r *http.Request) *store.User {
+	if s.store == nil || s.auth == nil {
+		return nil
+	}
+	uid, ok := s.auth.VerifySession(r)
+	if !ok {
+		return nil
+	}
+	u, err := s.store.GetUserByID(uid)
+	if err != nil {
+		return nil
+	}
+	return u
+}
+
+func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) (*store.User, bool) {
+	if s.store == nil {
+		return nil, true
+	}
+	u := s.currentUser(r)
+	if u == nil {
+		http.Redirect(w, r, "/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
+		return nil, false
+	}
+	return u, true
 }
 
 func (s *Server) handleStyleCSS(w http.ResponseWriter, r *http.Request) {
@@ -155,53 +261,75 @@ func (s *Server) handleTheme(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleContent(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+
 	theme := currentTheme(r)
 	rel := cleanRelPath(r.URL.Path)
 
 	if rel == "" {
-		s.serveMarkdown(w, r, "index.md", true, theme)
+		s.serveIndex(w, r, theme, u)
 		return
 	}
 	if !isAllowedPath(rel) {
-		s.renderError(w, http.StatusNotFound, "Not Found", "The requested document could not be found.", theme, r.URL.RequestURI())
+		s.renderError(w, http.StatusNotFound, "Not Found", "The requested document could not be found.", theme, r.URL.RequestURI(), u)
 		return
 	}
 
 	if mdRel, isIndex, ok := s.resolveMarkdown(rel); ok {
-		s.serveMarkdown(w, r, mdRel, isIndex, theme)
+		if isIndex && mdRel == "index.md" {
+			s.serveIndex(w, r, theme, u)
+			return
+		}
+		if !s.canAccessMarkdown(u, mdRel) {
+			s.renderError(w, http.StatusNotFound, "Not Found", "The requested document could not be found.", theme, r.URL.RequestURI(), u)
+			return
+		}
+		s.serveMarkdown(w, r, mdRel, isIndex, theme, u)
 		return
 	}
 
-	if info, err := s.root.Stat(rel); err == nil && !info.IsDir() {
+	if info, err := s.statFile(rel); err == nil && !info.IsDir() {
+		if !s.canAccessAsset(u, rel) {
+			s.renderError(w, http.StatusNotFound, "Not Found", "The requested document could not be found.", theme, r.URL.RequestURI(), u)
+			return
+		}
 		s.serveStaticFile(w, r, rel, info)
 		return
 	}
 
-	s.renderError(w, http.StatusNotFound, "Not Found", "The requested document could not be found.", theme, r.URL.RequestURI())
+	s.renderError(w, http.StatusNotFound, "Not Found", "The requested document could not be found.", theme, r.URL.RequestURI(), u)
 }
 
 func (s *Server) handlePDF(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+
 	theme := currentTheme(r)
 	if s.pdf == nil {
-		s.renderError(w, http.StatusServiceUnavailable, "PDF Unavailable", "PDF generator is not initialized.", theme, r.URL.RequestURI())
+		s.renderError(w, http.StatusServiceUnavailable, "PDF Unavailable", "PDF generator is not initialized.", theme, r.URL.RequestURI(), u)
 		return
 	}
 
 	rel := cleanRelPath(r.PathValue("path"))
 	if rel != "" && !isAllowedPath(rel) {
-		s.renderError(w, http.StatusNotFound, "Not Found", "The requested document could not be found.", theme, r.URL.RequestURI())
+		s.renderError(w, http.StatusNotFound, "Not Found", "The requested document could not be found.", theme, r.URL.RequestURI(), u)
 		return
 	}
 
 	mdRel, isIndex, ok := s.resolveMarkdown(rel)
-	if !ok {
-		s.renderError(w, http.StatusNotFound, "Not Found", "The requested document could not be found.", theme, r.URL.RequestURI())
+	if !ok || (!isIndex && !s.canAccessMarkdown(u, mdRel)) {
+		s.renderError(w, http.StatusNotFound, "Not Found", "The requested document could not be found.", theme, r.URL.RequestURI(), u)
 		return
 	}
 
 	src, err := s.readFile(mdRel)
 	if err != nil {
-		s.renderError(w, http.StatusNotFound, "Not Found", "The requested document could not be found.", theme, r.URL.RequestURI())
+		s.renderError(w, http.StatusNotFound, "Not Found", "The requested document could not be found.", theme, r.URL.RequestURI(), u)
 		return
 	}
 
@@ -210,7 +338,7 @@ func (s *Server) handlePDF(w http.ResponseWriter, r *http.Request) {
 
 	pdfBytes, err := s.pdf.RenderPDF(title, src, baseDir)
 	if err != nil {
-		s.renderError(w, http.StatusInternalServerError, "PDF Error", "Failed to generate PDF document.", theme, r.URL.RequestURI())
+		s.renderError(w, http.StatusInternalServerError, "PDF Error", "Failed to generate PDF document.", theme, r.URL.RequestURI(), u)
 		return
 	}
 
@@ -220,16 +348,31 @@ func (s *Server) handlePDF(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(pdfBytes)
 }
 
-// resolveMarkdown resolves a clean relative path to a Markdown file (handling
-// empty path -> index.md, directory -> dir/index.md, and wiki links without .md).
+func (s *Server) statFile(rel string) (fs.FileInfo, error) {
+	s.rootMu.RLock()
+	defer s.rootMu.RUnlock()
+	return s.root.Stat(rel)
+}
+
+func (s *Server) readFile(relPath string) ([]byte, error) {
+	s.rootMu.RLock()
+	defer s.rootMu.RUnlock()
+	f, err := s.root.Open(relPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
+}
+
 func (s *Server) resolveMarkdown(rel string) (mdRel string, isIndex bool, ok bool) {
 	if rel == "" {
 		return "index.md", true, true
 	}
-	if info, err := s.root.Stat(rel); err == nil {
+	if info, err := s.statFile(rel); err == nil {
 		if info.IsDir() {
 			idx := path.Join(rel, "index.md")
-			if idxInfo, idxErr := s.root.Stat(idx); idxErr == nil && !idxInfo.IsDir() {
+			if idxInfo, idxErr := s.statFile(idx); idxErr == nil && !idxInfo.IsDir() {
 				return idx, true, true
 			}
 			return "", false, false
@@ -242,20 +385,11 @@ func (s *Server) resolveMarkdown(rel string) (mdRel string, isIndex bool, ok boo
 
 	if !strings.EqualFold(path.Ext(rel), ".md") {
 		candidate := rel + ".md"
-		if info, err := s.root.Stat(candidate); err == nil && !info.IsDir() {
+		if info, err := s.statFile(candidate); err == nil && !info.IsDir() {
 			return candidate, false, true
 		}
 	}
 	return "", false, false
-}
-
-func (s *Server) readFile(relPath string) ([]byte, error) {
-	f, err := s.root.Open(relPath)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	return io.ReadAll(f)
 }
 
 type pageData struct {
@@ -267,23 +401,48 @@ type pageData struct {
 	PDFURL     string
 	StyleHash  string
 	IsIndex    bool
+	LoggedIn   bool
+	IsAdmin    bool
 	Content    template.HTML
 }
 
-func (s *Server) serveMarkdown(w http.ResponseWriter, r *http.Request, relPath string, isIndex bool, theme string) {
+func (s *Server) serveIndex(w http.ResponseWriter, r *http.Request, theme string, u *store.User) {
+	src := s.buildFilteredIndex(u)
+	rendered, err := s.renderer.Render(src, theme)
+	if err != nil {
+		s.renderError(w, http.StatusInternalServerError, "Render Error", "Failed to render Markdown.", theme, r.URL.RequestURI(), u)
+		return
+	}
+
+	data := pageData{
+		SiteName:   s.siteName,
+		Title:      s.documentTitle("index.md", src, true),
+		Theme:      theme,
+		NextTheme:  otherTheme(theme),
+		CurrentURL: r.URL.RequestURI(),
+		StyleHash:  s.styleHash,
+		IsIndex:    true,
+		LoggedIn:   u != nil,
+		IsAdmin:    u != nil && u.IsAdmin,
+		Content:    template.HTML(rendered),
+	}
+	execHTML(w, func(buf *bytes.Buffer) error { return s.pageTmpl.Execute(buf, data) }, http.StatusOK)
+}
+
+func (s *Server) serveMarkdown(w http.ResponseWriter, r *http.Request, relPath string, isIndex bool, theme string, u *store.User) {
 	src, err := s.readFile(relPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			s.renderError(w, http.StatusNotFound, "Not Found", "The requested document could not be found.", theme, r.URL.RequestURI())
+			s.renderError(w, http.StatusNotFound, "Not Found", "The requested document could not be found.", theme, r.URL.RequestURI(), u)
 			return
 		}
-		s.renderError(w, http.StatusInternalServerError, "Server Error", "Failed to load document.", theme, r.URL.RequestURI())
+		s.renderError(w, http.StatusInternalServerError, "Server Error", "Failed to load document.", theme, r.URL.RequestURI(), u)
 		return
 	}
 
 	rendered, err := s.renderer.Render(src, theme)
 	if err != nil {
-		s.renderError(w, http.StatusInternalServerError, "Render Error", "Failed to render Markdown.", theme, r.URL.RequestURI())
+		s.renderError(w, http.StatusInternalServerError, "Render Error", "Failed to render Markdown.", theme, r.URL.RequestURI(), u)
 		return
 	}
 
@@ -301,21 +460,17 @@ func (s *Server) serveMarkdown(w http.ResponseWriter, r *http.Request, relPath s
 		PDFURL:     pdfURL,
 		StyleHash:  s.styleHash,
 		IsIndex:    isIndex,
+		LoggedIn:   u != nil,
+		IsAdmin:    u != nil && u.IsAdmin,
 		Content:    template.HTML(rendered),
 	}
-
-	var buf bytes.Buffer
-	if err := s.pageTmpl.Execute(&buf, data); err != nil {
-		http.Error(w, "Template error", http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write(buf.Bytes())
+	execHTML(w, func(buf *bytes.Buffer) error { return s.pageTmpl.Execute(buf, data) }, http.StatusOK)
 }
 
 func (s *Server) serveStaticFile(w http.ResponseWriter, r *http.Request, relPath string, info fs.FileInfo) {
+	s.rootMu.RLock()
 	f, err := s.root.Open(relPath)
+	s.rootMu.RUnlock()
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -337,9 +492,11 @@ type errorData struct {
 	NextTheme  string
 	CurrentURL string
 	StyleHash  string
+	LoggedIn   bool
+	IsAdmin    bool
 }
 
-func (s *Server) renderError(w http.ResponseWriter, code int, title, message, theme, currentURL string) {
+func (s *Server) renderError(w http.ResponseWriter, code int, title, message, theme, currentURL string, u *store.User) {
 	data := errorData{
 		SiteName:   s.siteName,
 		Code:       code,
@@ -349,16 +506,10 @@ func (s *Server) renderError(w http.ResponseWriter, code int, title, message, th
 		NextTheme:  otherTheme(theme),
 		CurrentURL: currentURL,
 		StyleHash:  s.styleHash,
+		LoggedIn:   u != nil,
+		IsAdmin:    u != nil && u.IsAdmin,
 	}
-
-	var buf bytes.Buffer
-	if err := s.errorTmpl.Execute(&buf, data); err != nil {
-		http.Error(w, title, code)
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(code)
-	_, _ = w.Write(buf.Bytes())
+	execHTML(w, func(buf *bytes.Buffer) error { return s.errorTmpl.Execute(buf, data) }, code)
 }
 
 func cleanRelPath(p string) string {

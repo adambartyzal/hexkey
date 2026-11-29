@@ -59,7 +59,12 @@ func newTestServer(t *testing.T) *Server {
 		t.Fatalf("write jpeg: %v", err)
 	}
 
-	srv, err := NewServer(contentDir, "Freebike Docs", mdRenderer, pdfRenderer)
+	srv, err := NewServer(Config{
+		ContentDir: contentDir,
+		SiteName:   "Freebike Docs",
+		Renderer:   mdRenderer,
+		PDF:        pdfRenderer,
+	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}

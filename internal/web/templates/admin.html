@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="{{.Theme}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Admin — {{.SiteName}}</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/static/style.css?v={{.StyleHash}}">
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <nav class="header-nav" aria-label="Navigation">
+        <a class="brand-link" href="/">{{.SiteName}}</a>
+        <span class="nav-sep" aria-hidden="true">/</span>
+        <span class="current-doc">Admin</span>
+      </nav>
+      <div class="header-actions">
+        <form class="theme-form" method="POST" action="/theme">
+          <input type="hidden" name="theme" value="{{.NextTheme}}">
+          <input type="hidden" name="next" value="{{.CurrentURL}}">
+          <button class="icon-btn" type="submit" aria-label="Toggle theme" title="Toggle theme">
+            {{if eq .Theme "dark"}}
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="5"/>
+              <line x1="12" y1="1" x2="12" y2="3"/>
+              <line x1="12" y1="21" x2="12" y2="23"/>
+              <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/>
+              <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/>
+              <line x1="1" y1="12" x2="3" y2="12"/>
+              <line x1="21" y1="12" x2="23" y2="12"/>
+              <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/>
+              <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>
+            </svg>
+            {{else}}
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+            </svg>
+            {{end}}
+          </button>
+        </form>
+        <form class="theme-form" method="POST" action="/logout">
+          <button class="icon-btn" type="submit" aria-label="Sign out" title="Sign out">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+              <polyline points="16 17 21 12 16 7"/>
+              <line x1="21" y1="12" x2="9" y2="12"/>
+            </svg>
+          </button>
+        </form>
+      </div>
+    </div>
+  </header>
+
+  <main class="page-main admin-main">
+    {{if .FlashMsg}}
+    <div class="flash flash-ok">{{.FlashMsg}}</div>
+    {{end}}
+    {{if .FlashErr}}
+    <div class="flash flash-error">{{.FlashErr}}</div>
+    {{end}}
+
+    <section class="admin-card">
+      <h2>Git Repository Sync</h2>
+      <form method="POST" action="/admin/git/sync" class="stack-form">
+        <label class="field">
+          <span>Repository URL (HTTPS)</span>
+          <input type="url" name="repo_url" value="{{.GitRepoURL}}" placeholder="https://github.com/org/repo.wiki.git" required>
+        </label>
+        <div class="field-row">
+          <label class="field">
+            <span>Branch (optional)</span>
+            <input type="text" name="branch" value="{{.GitBranch}}" placeholder="main / master">
+          </label>
+          <label class="field">
+            <span>Access Token (optional, for private repos)</span>
+            <input type="password" name="token" placeholder="{{if .HasGitToken}}•••••••• (saved; leave empty to keep){{else}}ghp_...{{end}}">
+          </label>
+        </div>
+        {{if .HasGitToken}}
+        <label class="check-inline">
+          <input type="checkbox" name="clear_token" value="1">
+          <span>Clear saved token</span>
+        </label>
+        {{end}}
+        <div class="form-footer">
+          <button class="btn btn-primary" type="submit">Sync Repository</button>
+          {{if .LastSync}}
+          <span class="muted-text">Last sync: {{.LastSync}}</span>
+          {{end}}
+        </div>
+      </form>
+    </section>
+
+    <section class="admin-card">
+      <h2>Users</h2>
+      <table class="admin-table">
+        <thead>
+          <tr>
+            <th>Username</th>
+            <th>Role</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Users}}
+          <tr{{if and $.SelectedUser (eq $.SelectedUser.ID .ID)}} class="is-selected"{{end}}>
+            <td><strong>{{.Username}}</strong></td>
+            <td>{{if .IsAdmin}}<span class="badge badge-admin">Admin</span>{{else}}<span class="badge">User</span>{{end}}</td>
+            <td class="actions-cell">
+              <a class="btn btn-sm" href="/admin?user={{.ID}}">Manage</a>
+              {{if ne .ID $.CurrentUser.ID}}
+              <form method="POST" action="/admin/users/delete" class="inline-form">
+                <input type="hidden" name="user_id" value="{{.ID}}">
+                <button class="btn btn-sm btn-danger" type="submit">Delete</button>
+              </form>
+              {{end}}
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+
+      <h3>Add User</h3>
+      <form method="POST" action="/admin/users/create" class="inline-create-form">
+        <input type="text" name="username" placeholder="Username" required>
+        <input type="password" name="password" placeholder="Password (min. 4 chars)" minlength="4" required>
+        <label class="check-inline">
+          <input type="checkbox" name="is_admin" value="1">
+          <span>Admin</span>
+        </label>
+        <button class="btn btn-primary" type="submit">Create</button>
+      </form>
+    </section>
+
+    {{if .SelectedUser}}
+    <section class="admin-card">
+      <h2>Access for {{.SelectedUser.Username}}</h2>
+      {{if .SelectedUser.IsAdmin}}
+      <p class="muted-text">Admin users automatically have access to all documents and assets.</p>
+      {{else}}
+      <form method="POST" action="/admin/users/docs" class="stack-form">
+        <input type="hidden" name="user_id" value="{{.SelectedUser.ID}}">
+        {{if .Docs}}
+        <div class="doc-checklist">
+          {{range .Docs}}
+          <label class="doc-check-item">
+            <input type="checkbox" name="docs" value="{{.Path}}"{{if .Checked}} checked{{end}}>
+            <span class="doc-check-title">{{.Title}}</span>
+            <span class="doc-check-path">{{.Path}}</span>
+          </label>
+          {{end}}
+        </div>
+        {{else}}
+        <p class="muted-text">No Markdown documents found in content directory.</p>
+        {{end}}
+        <div>
+          <button class="btn btn-primary" type="submit">Save Permissions</button>
+        </div>
+      </form>
+      {{end}}
+
+      <h3>Change Password</h3>
+      <form method="POST" action="/admin/users/password" class="inline-create-form">
+        <input type="hidden" name="user_id" value="{{.SelectedUser.ID}}">
+        <input type="password" name="password" placeholder="New password (min. 4 chars)" minlength="4" required>
+        <button class="btn" type="submit">Update Password</button>
+      </form>
+    </section>
+    {{end}}
+  </main>
+</body>
+</html>
