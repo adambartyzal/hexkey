@@ -21,7 +21,7 @@ A **zero-JavaScript**, single-binary Go web server for viewing Markdown document
 ### Build
 
 ```bash
-CGO_ENABLED=0 go build -ldflags="-s -w" -o hexkey .
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o hexkey .
 ```
 
 ### Run (Open Mode — No Login)
@@ -57,6 +57,19 @@ Place your Markdown files and assets in `content/` (with `content/index.md` as t
 | `-name` | `Hexkey` | Default brand name (can be overridden in `/admin` when `-db` is used) |
 | `-db` | *(none)* | Optional SQLite database path; enables login, roles, permissions, and `/admin` |
 | `-create-admin` | *(none)* | Create or update an admin account as `username:password` (requires `-db`) and exit |
+
+## Multi-User & Admin Guide
+
+When started with `-db`, Hexkey requires authentication and enables `/admin` for administrators:
+
+- **Roles**:
+  - **Admin** — full read access to all documents, PDF export, and `/admin` management.
+  - **Viewer** — read-only access to all documents and PDFs; no access to `/admin`.
+  - **User** — read-only access strictly to documents checked in `/admin` and images/assets referenced by those documents.
+- **Self-service passwords**: Admins create accounts with a username and role only. On first login (or after an admin clicks **Reset Password**), the user is redirected to `/setup` to choose their own password. Resetting a password immediately invalidates existing sessions for that account.
+- **Site Settings**: Update the **Site Name** and upload a **PDF Cover Logo** (PNG, JPEG, or GIF, up to 5 MB) directly in `/admin` without restarting the server.
+- **Git Repository Sync**: Clone or pull a Git repository (HTTPS with optional access token, or a local path) directly into `-dir`.
+  > **Note:** Switching to a different repository URL replaces the contents of `-dir`. Point `-dir` to a dedicated content directory (or use the default `./content`) when using Git Sync.
 
 ## Development
 
