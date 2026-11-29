@@ -16,38 +16,8 @@
         <span class="current-doc">Admin</span>
       </nav>
       <div class="header-actions">
-        <form class="theme-form" method="POST" action="/theme">
-          <input type="hidden" name="theme" value="{{.NextTheme}}">
-          <input type="hidden" name="next" value="{{.CurrentURL}}">
-          <button class="icon-btn" type="submit" aria-label="Toggle theme" title="Toggle theme">
-            {{if eq .Theme "dark"}}
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="12" cy="12" r="5"/>
-              <line x1="12" y1="1" x2="12" y2="3"/>
-              <line x1="12" y1="21" x2="12" y2="23"/>
-              <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/>
-              <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/>
-              <line x1="1" y1="12" x2="3" y2="12"/>
-              <line x1="21" y1="12" x2="23" y2="12"/>
-              <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/>
-              <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>
-            </svg>
-            {{else}}
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
-            </svg>
-            {{end}}
-          </button>
-        </form>
-        <form class="theme-form" method="POST" action="/logout">
-          <button class="icon-btn" type="submit" aria-label="Sign out" title="Sign out">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
-              <polyline points="16 17 21 12 16 7"/>
-              <line x1="21" y1="12" x2="9" y2="12"/>
-            </svg>
-          </button>
-        </form>
+        {{template "theme-toggle" .}}
+        {{template "logout-btn" .}}
       </div>
     </div>
   </header>
@@ -61,11 +31,37 @@
     {{end}}
 
     <section class="admin-card">
+      <h2>Site Settings</h2>
+      <form method="POST" action="/admin/settings" enctype="multipart/form-data" class="stack-form">
+        <label class="field">
+          <span>Site Name</span>
+          <input type="text" name="site_name" value="{{.SiteName}}" placeholder="Hexkey" required>
+        </label>
+        <label class="field">
+          <span>PDF Cover Logo (PNG / JPEG, optional)</span>
+          <input type="file" name="logo" accept="image/png,image/jpeg,image/gif">
+        </label>
+        {{if .HasLogo}}
+        <div class="form-footer">
+          <img src="/admin/logo" alt="Current PDF cover logo" style="max-height: 36px; width: auto; border-radius: 4px; background: #fff; padding: 4px; border: 1px solid var(--border-default);">
+          <label class="check-inline">
+            <input type="checkbox" name="clear_logo" value="1">
+            <span>Remove logo</span>
+          </label>
+        </div>
+        {{end}}
+        <div>
+          <button class="btn btn-primary" type="submit">Save Settings</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="admin-card">
       <h2>Git Repository Sync</h2>
       <form method="POST" action="/admin/git/sync" class="stack-form">
         <label class="field">
-          <span>Repository URL (HTTPS)</span>
-          <input type="url" name="repo_url" value="{{.GitRepoURL}}" placeholder="https://github.com/org/repo.wiki.git" required>
+          <span>Repository URL (HTTPS or local path)</span>
+          <input type="text" name="repo_url" value="{{.GitRepoURL}}" placeholder="https://github.com/org/repo.wiki.git" required>
         </label>
         <div class="field-row">
           <label class="field">
@@ -94,11 +90,13 @@
 
     <section class="admin-card">
       <h2>Users</h2>
+      <div class="table-wrap">
       <table class="admin-table">
         <thead>
           <tr>
             <th>Username</th>
             <th>Role</th>
+            <th>Password</th>
             <th>Actions</th>
           </tr>
         </thead>
@@ -106,9 +104,23 @@
           {{range .Users}}
           <tr{{if and $.SelectedUser (eq $.SelectedUser.ID .ID)}} class="is-selected"{{end}}>
             <td><strong>{{.Username}}</strong></td>
-            <td>{{if .IsAdmin}}<span class="badge badge-admin">Admin</span>{{else}}<span class="badge">User</span>{{end}}</td>
+            <td>
+              {{if eq .Role "admin"}}<span class="badge badge-admin">Admin</span>
+              {{else if eq .Role "viewer"}}<span class="badge badge-viewer">Viewer (All)</span>
+              {{else}}<span class="badge">User</span>{{end}}
+            </td>
+            <td>
+              {{if .HasPassword}}<span class="muted-text">Active</span>
+              {{else}}<span class="badge badge-pending">Pending setup</span>{{end}}
+            </td>
             <td class="actions-cell">
               <a class="btn btn-sm" href="/admin?user={{.ID}}">Manage</a>
+              {{if and .HasPassword (ne .ID $.CurrentUser.ID)}}
+              <form method="POST" action="/admin/users/reset-password" class="inline-form">
+                <input type="hidden" name="user_id" value="{{.ID}}">
+                <button class="btn btn-sm" type="submit">Reset Password</button>
+              </form>
+              {{end}}
               {{if ne .ID $.CurrentUser.ID}}
               <form method="POST" action="/admin/users/delete" class="inline-form">
                 <input type="hidden" name="user_id" value="{{.ID}}">
@@ -120,24 +132,41 @@
           {{end}}
         </tbody>
       </table>
+      </div>
 
       <h3>Add User</h3>
+      <p class="muted-text" style="margin: 0 0 10px;">New users set their own password on first login at <code>/setup</code>.</p>
       <form method="POST" action="/admin/users/create" class="inline-create-form">
         <input type="text" name="username" placeholder="Username" required>
-        <input type="password" name="password" placeholder="Password (min. 4 chars)" minlength="4" required>
-        <label class="check-inline">
-          <input type="checkbox" name="is_admin" value="1">
-          <span>Admin</span>
-        </label>
-        <button class="btn btn-primary" type="submit">Create</button>
+        <select name="role" class="select-input">
+          <option value="user">User (selected docs)</option>
+          <option value="viewer">Viewer (all docs, read-only)</option>
+          <option value="admin">Admin (full access)</option>
+        </select>
+        <button class="btn btn-primary" type="submit">Create User</button>
       </form>
     </section>
 
     {{if .SelectedUser}}
     <section class="admin-card">
-      <h2>Access for {{.SelectedUser.Username}}</h2>
-      {{if .SelectedUser.IsAdmin}}
-      <p class="muted-text">Admin users automatically have access to all documents and assets.</p>
+      <h2>Manage {{.SelectedUser.Username}}</h2>
+
+      <h3>Role</h3>
+      <form method="POST" action="/admin/users/role" class="inline-create-form">
+        <input type="hidden" name="user_id" value="{{.SelectedUser.ID}}">
+        <select name="role" class="select-input">
+          <option value="user"{{if eq .SelectedUser.Role "user"}} selected{{end}}>User (selected docs)</option>
+          <option value="viewer"{{if eq .SelectedUser.Role "viewer"}} selected{{end}}>Viewer (all docs, read-only)</option>
+          <option value="admin"{{if eq .SelectedUser.Role "admin"}} selected{{end}}>Admin (full access)</option>
+        </select>
+        <button class="btn" type="submit">Update Role</button>
+      </form>
+
+      <h3>Document Access</h3>
+      {{if eq .SelectedUser.Role "admin"}}
+      <p class="muted-text">Admin users automatically have access to all documents and settings.</p>
+      {{else if eq .SelectedUser.Role "viewer"}}
+      <p class="muted-text">Viewer users automatically have read-only access to all documents and assets.</p>
       {{else}}
       <form method="POST" action="/admin/users/docs" class="stack-form">
         <input type="hidden" name="user_id" value="{{.SelectedUser.ID}}">
@@ -160,12 +189,16 @@
       </form>
       {{end}}
 
-      <h3>Change Password</h3>
-      <form method="POST" action="/admin/users/password" class="inline-create-form">
+      <h3>Password</h3>
+      {{if .SelectedUser.HasPassword}}
+      <form method="POST" action="/admin/users/reset-password" class="inline-create-form">
         <input type="hidden" name="user_id" value="{{.SelectedUser.ID}}">
-        <input type="password" name="password" placeholder="New password (min. 4 chars)" minlength="4" required>
-        <button class="btn" type="submit">Update Password</button>
+        <button class="btn btn-danger" type="submit">Reset Password</button>
+        <span class="muted-text">Clears the password so the user can set a new one on next login.</span>
       </form>
+      {{else}}
+      <p class="muted-text">No password set yet — user will set their own password on first login at <code>/setup</code>.</p>
+      {{end}}
     </section>
     {{end}}
   </main>

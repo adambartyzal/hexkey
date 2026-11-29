@@ -62,6 +62,7 @@ type Server struct {
 	pageTmpl   *template.Template
 	errorTmpl  *template.Template
 	loginTmpl  *template.Template
+	setupTmpl  *template.Template
 	adminTmpl  *template.Template
 	styleCSS   []byte
 	faviconSVG []byte
@@ -88,7 +89,7 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	parseTmpl := func(name string) (*template.Template, error) {
-		return template.ParseFS(assetsFS, "templates/"+name)
+		return template.ParseFS(assetsFS, "templates/"+name, "templates/partials.html")
 	}
 	pageTmpl, err := parseTmpl("page.html")
 	if err != nil {
@@ -101,6 +102,11 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	loginTmpl, err := parseTmpl("login.html")
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
+	setupTmpl, err := parseTmpl("setup.html")
 	if err != nil {
 		root.Close()
 		return nil, err
@@ -135,6 +141,7 @@ func NewServer(cfg Config) (*Server, error) {
 		pageTmpl:   pageTmpl,
 		errorTmpl:  errorTmpl,
 		loginTmpl:  loginTmpl,
+		setupTmpl:  setupTmpl,
 		adminTmpl:  adminTmpl,
 		styleCSS:   styleCSS,
 		faviconSVG: faviconSVG,
@@ -151,13 +158,18 @@ func NewServer(cfg Config) (*Server, error) {
 	// Auth & Admin routes
 	s.mux.HandleFunc("GET /login", s.handleLoginGet)
 	s.mux.HandleFunc("POST /login", s.handleLoginPost)
+	s.mux.HandleFunc("GET /setup", s.handleSetupGet)
+	s.mux.HandleFunc("POST /setup", s.handleSetupPost)
 	s.mux.HandleFunc("POST /logout", s.handleLogout)
 	s.mux.HandleFunc("GET /admin", s.handleAdminGet)
 	s.mux.HandleFunc("POST /admin/users/create", s.handleAdminUserCreate)
-	s.mux.HandleFunc("POST /admin/users/password", s.handleAdminUserPassword)
+	s.mux.HandleFunc("POST /admin/users/role", s.handleAdminUserRole)
+	s.mux.HandleFunc("POST /admin/users/reset-password", s.handleAdminUserResetPassword)
 	s.mux.HandleFunc("POST /admin/users/delete", s.handleAdminUserDelete)
 	s.mux.HandleFunc("POST /admin/users/docs", s.handleAdminUserDocs)
 	s.mux.HandleFunc("POST /admin/git/sync", s.handleAdminGitSync)
+	s.mux.HandleFunc("POST /admin/settings", s.handleAdminSettings)
+	s.mux.HandleFunc("GET /admin/logo", s.handleAdminLogo)
 
 	// Content & PDF routes
 	s.mux.HandleFunc("GET /pdf/{path...}", s.handlePDF)
@@ -198,6 +210,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
+func (s *Server) currentSiteName() string {
+	if s.store != nil {
+		if v, err := s.store.GetSetting("site_name"); err == nil && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return s.siteName
+}
+
 func (s *Server) currentUser(r *http.Request) *store.User {
 	if s.store == nil || s.auth == nil {
 		return nil
@@ -207,7 +228,7 @@ func (s *Server) currentUser(r *http.Request) *store.User {
 		return nil
 	}
 	u, err := s.store.GetUserByID(uid)
-	if err != nil {
+	if err != nil || !u.HasPassword {
 		return nil
 	}
 	return u
@@ -415,7 +436,7 @@ func (s *Server) serveIndex(w http.ResponseWriter, r *http.Request, theme string
 	}
 
 	data := pageData{
-		SiteName:   s.siteName,
+		SiteName:   s.currentSiteName(),
 		Title:      s.documentTitle("index.md", src, true),
 		Theme:      theme,
 		NextTheme:  otherTheme(theme),
@@ -423,7 +444,7 @@ func (s *Server) serveIndex(w http.ResponseWriter, r *http.Request, theme string
 		StyleHash:  s.styleHash,
 		IsIndex:    true,
 		LoggedIn:   u != nil,
-		IsAdmin:    u != nil && u.IsAdmin,
+		IsAdmin:    u != nil && u.IsAdmin(),
 		Content:    template.HTML(rendered),
 	}
 	execHTML(w, func(buf *bytes.Buffer) error { return s.pageTmpl.Execute(buf, data) }, http.StatusOK)
@@ -452,7 +473,7 @@ func (s *Server) serveMarkdown(w http.ResponseWriter, r *http.Request, relPath s
 	}
 
 	data := pageData{
-		SiteName:   s.siteName,
+		SiteName:   s.currentSiteName(),
 		Title:      s.documentTitle(relPath, src, isIndex),
 		Theme:      theme,
 		NextTheme:  otherTheme(theme),
@@ -461,7 +482,7 @@ func (s *Server) serveMarkdown(w http.ResponseWriter, r *http.Request, relPath s
 		StyleHash:  s.styleHash,
 		IsIndex:    isIndex,
 		LoggedIn:   u != nil,
-		IsAdmin:    u != nil && u.IsAdmin,
+		IsAdmin:    u != nil && u.IsAdmin(),
 		Content:    template.HTML(rendered),
 	}
 	execHTML(w, func(buf *bytes.Buffer) error { return s.pageTmpl.Execute(buf, data) }, http.StatusOK)
@@ -498,7 +519,7 @@ type errorData struct {
 
 func (s *Server) renderError(w http.ResponseWriter, code int, title, message, theme, currentURL string, u *store.User) {
 	data := errorData{
-		SiteName:   s.siteName,
+		SiteName:   s.currentSiteName(),
 		Code:       code,
 		Title:      title,
 		Message:    message,
@@ -507,7 +528,7 @@ func (s *Server) renderError(w http.ResponseWriter, code int, title, message, th
 		CurrentURL: currentURL,
 		StyleHash:  s.styleHash,
 		LoggedIn:   u != nil,
-		IsAdmin:    u != nil && u.IsAdmin,
+		IsAdmin:    u != nil && u.IsAdmin(),
 	}
 	execHTML(w, func(buf *bytes.Buffer) error { return s.errorTmpl.Execute(buf, data) }, code)
 }
@@ -557,7 +578,7 @@ func (s *Server) documentTitle(relPath string, src []byte, isIndex bool) string 
 		}
 	}
 	if isIndex {
-		return s.siteName
+		return s.currentSiteName()
 	}
 	base := path.Base(relPath)
 	base = strings.TrimSuffix(base, path.Ext(base))
@@ -565,7 +586,7 @@ func (s *Server) documentTitle(relPath string, src []byte, isIndex bool) string 
 	base = strings.ReplaceAll(base, "_", " ")
 	base = strings.TrimSpace(base)
 	if base == "" {
-		return s.siteName
+		return s.currentSiteName()
 	}
 	return base
 }

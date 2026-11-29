@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"codeberg.org/go-pdf/fpdf"
@@ -55,45 +56,52 @@ const (
 type PDFRenderer struct {
 	md       *MarkdownRenderer
 	svg      *svgRasterizer
+	logoMu   sync.RWMutex
 	logoData []byte
 	logoType string
 }
 
 // NewPDFRenderer creates a PDFRenderer backed by MarkdownRenderer's Mermaid engine
-// and an embedded pure-Go WASM resvg rasterizer. logoPath is an optional path to
-// a PNG/JPEG/GIF image placed under the cover page title.
-func NewPDFRenderer(md *MarkdownRenderer, logoPath string) (*PDFRenderer, error) {
+// and an embedded pure-Go WASM resvg rasterizer.
+func NewPDFRenderer(md *MarkdownRenderer) (*PDFRenderer, error) {
 	svgR, err := newSVGRasterizer()
 	if err != nil {
 		return nil, err
 	}
+	return &PDFRenderer{md: md, svg: svgR}, nil
+}
 
-	var logoData []byte
-	var logoType string
-	if strings.TrimSpace(logoPath) != "" {
-		raw, err := os.ReadFile(logoPath)
-		if err != nil {
-			_ = svgR.Close()
-			return nil, fmt.Errorf("read cover logo %q: %w", logoPath, err)
-		}
-		_, format, err := image.DecodeConfig(bytes.NewReader(raw))
-		if err != nil {
-			_ = svgR.Close()
-			return nil, fmt.Errorf("decode cover logo %q: %w", logoPath, err)
-		}
-		logoType = strings.ToUpper(format)
-		if logoType == "JPEG" {
-			logoType = "JPG"
-		}
-		logoData = raw
+// SetLogo sets (or clears when raw is empty) the cover page logo image (PNG/JPEG/GIF).
+func (p *PDFRenderer) SetLogo(raw []byte) error {
+	if len(raw) == 0 {
+		p.logoMu.Lock()
+		p.logoData = nil
+		p.logoType = ""
+		p.logoMu.Unlock()
+		return nil
 	}
+	_, format, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return fmt.Errorf("invalid logo image (expected PNG, JPEG, or GIF): %w", err)
+	}
+	imgType := strings.ToUpper(format)
+	if imgType == "JPEG" {
+		imgType = "JPG"
+	}
+	cp := make([]byte, len(raw))
+	copy(cp, raw)
 
-	return &PDFRenderer{
-		md:       md,
-		svg:      svgR,
-		logoData: logoData,
-		logoType: logoType,
-	}, nil
+	p.logoMu.Lock()
+	p.logoData = cp
+	p.logoType = imgType
+	p.logoMu.Unlock()
+	return nil
+}
+
+func (p *PDFRenderer) getLogo() ([]byte, string) {
+	p.logoMu.RLock()
+	defer p.logoMu.RUnlock()
+	return p.logoData, p.logoType
 }
 
 // Close releases the underlying WASM SVG rasterizer resources.
@@ -131,7 +139,8 @@ func (p *PDFRenderer) RenderPDF(title string, mdSrc []byte, baseDir string) ([]b
 		doc.CellFormat(0, 6, fmt.Sprintf("%d", doc.PageNo()), "", 0, "C", false, 0, "")
 	})
 
-	drawCoverPage(doc, title, p.logoData, p.logoType)
+	logoData, logoType := p.getLogo()
+	drawCoverPage(doc, title, logoData, logoType)
 
 	// Page 2+: Manual content.
 	doc.AddPage()

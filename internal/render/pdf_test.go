@@ -15,7 +15,7 @@ func TestRenderPDFDocument(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMarkdownRenderer: %v", err)
 	}
-	pdfR, err := NewPDFRenderer(md, "")
+	pdfR, err := NewPDFRenderer(md)
 	if err != nil {
 		t.Fatalf("NewPDFRenderer: %v", err)
 	}
@@ -85,7 +85,7 @@ func TestRenderPDFWithMermaid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMarkdownRenderer: %v", err)
 	}
-	pdfR, err := NewPDFRenderer(md, "")
+	pdfR, err := NewPDFRenderer(md)
 	if err != nil {
 		t.Fatalf("NewPDFRenderer: %v", err)
 	}

@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="{{.Theme}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Set Password — {{.SiteName}}</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/static/style.css?v={{.StyleHash}}">
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <nav class="header-nav" aria-label="Navigation">
+        <a class="brand-link" href="/">{{.SiteName}}</a>
+      </nav>
+      <div class="header-actions">
+        {{template "theme-toggle" .}}
+      </div>
+    </div>
+  </header>
+
+  <main class="page-main">
+    <div class="auth-card">
+      <h1>Set Password</h1>
+      <p class="muted-text" style="text-align: center; margin: 0 0 16px;">Choose a password for your account.</p>
+      {{if .Error}}
+      <div class="flash flash-error" style="margin-bottom: 12px;">{{.Error}}</div>
+      {{end}}
+      <form method="POST" action="/setup" class="stack-form">
+        <input type="hidden" name="next" value="{{.Next}}">
+        <label class="field">
+          <span>Username</span>
+          <input type="text" name="username" value="{{.Username}}" autocomplete="username" required{{if not .Username}} autofocus{{end}}>
+        </label>
+        <label class="field">
+          <span>New Password</span>
+          <input type="password" name="password" autocomplete="new-password" minlength="4" required{{if .Username}} autofocus{{end}}>
+        </label>
+        <label class="field">
+          <span>Confirm Password</span>
+          <input type="password" name="confirm" autocomplete="new-password" minlength="4" required>
+        </label>
+        <button class="btn btn-primary" type="submit">Set Password &amp; Sign In</button>
+      </form>
+      <p class="auth-alt"><a href="/login">← Back to Sign in</a></p>
+    </div>
+  </main>
+</body>
+</html>

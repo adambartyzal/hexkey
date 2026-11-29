@@ -62,7 +62,7 @@ func (s *Server) listAllMarkdownDocs() []DocEntry {
 }
 
 func (s *Server) allowedDocSet(u *store.User) map[string]bool {
-	if u == nil || u.IsAdmin || s.store == nil {
+	if u == nil || u.CanViewAll() || s.store == nil {
 		return nil
 	}
 	docs, err := s.store.GetAllowedDocs(u.ID)
@@ -77,7 +77,7 @@ func (s *Server) allowedDocSet(u *store.User) map[string]bool {
 }
 
 func (s *Server) canAccessMarkdown(u *store.User, mdRel string) bool {
-	if s.store == nil || u == nil || u.IsAdmin {
+	if s.store == nil || u == nil || u.CanViewAll() {
 		return true
 	}
 	allowed := s.allowedDocSet(u)
@@ -85,15 +85,15 @@ func (s *Server) canAccessMarkdown(u *store.User, mdRel string) bool {
 }
 
 var (
-	reMDAssetLink   = regexp.MustCompile(`!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)`)
-	reHTMLAssetSrc  = regexp.MustCompile(`(?i)<img\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')`)
-	reMDInlineLink  = regexp.MustCompile(`\[[^\]]+\]\(([^)#\s]+)(?:#[^)]*)?\)`)
+	reMDAssetLink  = regexp.MustCompile(`!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)`)
+	reHTMLAssetSrc = regexp.MustCompile(`(?i)<img\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+	reMDInlineLink = regexp.MustCompile(`\[[^\]]+\]\(([^)#\s]+)(?:#[^)]*)?\)`)
 )
 
 // canAccessAsset checks whether assetRel is referenced by at least one Markdown
 // document that user u is allowed to read.
 func (s *Server) canAccessAsset(u *store.User, assetRel string) bool {
-	if s.store == nil || u == nil || u.IsAdmin {
+	if s.store == nil || u == nil || u.CanViewAll() {
 		return true
 	}
 	docs, err := s.store.GetAllowedDocs(u.ID)
@@ -157,14 +157,14 @@ func resolveRelRef(docDir, ref string) string {
 }
 
 // buildFilteredIndex builds the index Markdown for the given user.
-// - If auth is off or user is admin: returns content/index.md (or an auto-generated list if missing).
-// - If user is non-admin: filters content/index.md to only show links to allowed docs,
-//   and appends any allowed docs not linked in index.md.
+//   - If auth is off or user is admin: returns content/index.md (or an auto-generated list if missing).
+//   - If user is non-admin: filters content/index.md to only show links to allowed docs,
+//     and appends any allowed docs not linked in index.md.
 func (s *Server) buildFilteredIndex(u *store.User) []byte {
 	indexSrc, err := s.readFile("index.md")
 	hasIndex := err == nil
 
-	if s.store == nil || u == nil || u.IsAdmin {
+	if s.store == nil || u == nil || u.CanViewAll() {
 		if hasIndex {
 			return indexSrc
 		}
@@ -242,7 +242,7 @@ func isListItemLine(trimmed string) bool {
 func (s *Server) autoIndexMarkdown(docs []DocEntry) []byte {
 	var b strings.Builder
 	b.WriteString("# ")
-	b.WriteString(s.siteName)
+	b.WriteString(s.currentSiteName())
 	b.WriteString("\n\n")
 	if len(docs) == 0 {
 		b.WriteString("*No documents available.*\n")

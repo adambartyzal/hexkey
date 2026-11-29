@@ -14,15 +14,41 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// ErrInvalidCredentials is returned when username or password does not match.
-var ErrInvalidCredentials = errors.New("invalid username or password")
+const (
+	RoleAdmin  = "admin"  // Full access + /admin management
+	RoleViewer = "viewer" // Read-only access to all documents and assets
+	RoleUser   = "user"   // Read-only access only to assigned documents
+)
+
+var (
+	// ErrInvalidCredentials is returned when username or password does not match.
+	ErrInvalidCredentials = errors.New("invalid username or password")
+	// ErrPasswordSetupRequired is returned when a user has not set their password yet.
+	ErrPasswordSetupRequired = errors.New("password setup required")
+	// ErrPasswordAlreadySet is returned when trying to run initial setup on an active account.
+	ErrPasswordAlreadySet = errors.New("password is already set")
+)
 
 // User represents a Hexkey account stored in SQLite.
 type User struct {
-	ID        int64
-	Username  string
-	IsAdmin   bool
-	CreatedAt string
+	ID          int64
+	Username    string
+	Role        string
+	HasPassword bool
+	CreatedAt   string
+}
+
+// IsAdmin returns true if the user has full administrative privileges.
+func (u *User) IsAdmin() bool { return u != nil && u.Role == RoleAdmin }
+
+// CanViewAll returns true if the user can view all documents (admin or viewer).
+func (u *User) CanViewAll() bool {
+	return u != nil && (u.Role == RoleAdmin || u.Role == RoleViewer)
+}
+
+// ValidRole checks whether role is one of admin, viewer, or user.
+func ValidRole(role string) bool {
+	return role == RoleAdmin || role == RoleViewer || role == RoleUser
 }
 
 // Store manages users, per-user document permissions, and application settings in SQLite.
@@ -36,7 +62,6 @@ func Open(dbPath string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %q: %w", dbPath, err)
 	}
-	// SQLite handles concurrent writers best with a single pooled connection.
 	db.SetMaxOpenConns(1)
 
 	if _, err := db.Exec(`PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;`); err != nil {
@@ -65,8 +90,9 @@ func (s *Store) migrate() error {
 CREATE TABLE IF NOT EXISTS users (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	username TEXT NOT NULL UNIQUE,
-	password_hash TEXT NOT NULL,
+	password_hash TEXT NOT NULL DEFAULT '',
 	is_admin INTEGER NOT NULL DEFAULT 0,
+	role TEXT NOT NULL DEFAULT 'user',
 	created_at TEXT NOT NULL
 );
 
@@ -85,33 +111,57 @@ CREATE TABLE IF NOT EXISTS settings (
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("migrate sqlite schema: %w", err)
 	}
+
+	// Upgrade older databases that don't yet have the role column.
+	var hasRoleCol bool
+	rows, err := s.db.Query(`PRAGMA table_info(users)`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var (
+			cid        int
+			name, ctyp string
+			notnull    int
+			dflt       sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &ctyp, &notnull, &dflt, &pk); err == nil && name == "role" {
+			hasRoleCol = true
+		}
+	}
+	_ = rows.Close()
+
+	if !hasRoleCol {
+		if _, err := s.db.Exec(`ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'`); err != nil {
+			return fmt.Errorf("add role column: %w", err)
+		}
+		if _, err := s.db.Exec(`UPDATE users SET role = 'admin' WHERE is_admin = 1`); err != nil {
+			return fmt.Errorf("backfill admin roles: %w", err)
+		}
+	}
 	return nil
 }
 
-// CreateUser creates a new user with a bcrypt-hashed password.
-func (s *Store) CreateUser(username, password string, isAdmin bool) (*User, error) {
+// CreateUser creates a new user without a password (the user sets it on first login).
+func (s *Store) CreateUser(username, role string) (*User, error) {
 	username = strings.TrimSpace(username)
 	if username == "" {
 		return nil, errors.New("username cannot be empty")
 	}
-	if len(password) < 4 {
-		return nil, errors.New("password must be at least 4 characters")
-	}
-
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-	if err != nil {
-		return nil, fmt.Errorf("hash password: %w", err)
+	if !ValidRole(role) {
+		role = RoleUser
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	adminInt := 0
-	if isAdmin {
+	if role == RoleAdmin {
 		adminInt = 1
 	}
 
 	res, err := s.db.Exec(
-		`INSERT INTO users (username, password_hash, is_admin, created_at) VALUES (?, ?, ?, ?)`,
-		username, string(hash), adminInt, now,
+		`INSERT INTO users (username, password_hash, is_admin, role, created_at) VALUES (?, '', ?, ?, ?)`,
+		username, adminInt, role, now,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create user %q: %w", username, err)
@@ -120,10 +170,10 @@ func (s *Store) CreateUser(username, password string, isAdmin bool) (*User, erro
 	if err != nil {
 		return nil, err
 	}
-	return &User{ID: id, Username: username, IsAdmin: isAdmin, CreatedAt: now}, nil
+	return &User{ID: id, Username: username, Role: role, HasPassword: false, CreatedAt: now}, nil
 }
 
-// UpsertAdmin creates an admin user or updates the password & admin flag if the user exists.
+// UpsertAdmin creates an admin user or updates the password & admin role if the user exists.
 func (s *Store) UpsertAdmin(username, password string) error {
 	username = strings.TrimSpace(username)
 	if username == "" || password == "" {
@@ -135,57 +185,119 @@ func (s *Store) UpsertAdmin(username, password string) error {
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	_, err = s.db.Exec(`
-		INSERT INTO users (username, password_hash, is_admin, created_at)
-		VALUES (?, ?, 1, ?)
-		ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash, is_admin = 1
+		INSERT INTO users (username, password_hash, is_admin, role, created_at)
+		VALUES (?, ?, 1, 'admin', ?)
+		ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash, is_admin = 1, role = 'admin'
 	`, username, string(hash), now)
 	return err
 }
 
-// Authenticate verifies username and password, returning the User on success.
-func (s *Store) Authenticate(username, password string) (*User, error) {
+// SetInitialPassword sets a password for a user whose password_hash is currently empty.
+func (s *Store) SetInitialPassword(username, password string) (*User, error) {
+	username = strings.TrimSpace(username)
+	if len(password) < 4 {
+		return nil, errors.New("password must be at least 4 characters")
+	}
+
 	var (
-		u        User
-		hash     string
-		adminInt int
+		u    User
+		hash string
 	)
 	err := s.db.QueryRow(
-		`SELECT id, username, password_hash, is_admin, created_at FROM users WHERE username = ?`,
-		strings.TrimSpace(username),
-	).Scan(&u.ID, &u.Username, &hash, &adminInt, &u.CreatedAt)
+		`SELECT id, username, password_hash, role, created_at FROM users WHERE username = ?`,
+		username,
+	).Scan(&u.ID, &u.Username, &hash, &u.Role, &u.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrInvalidCredentials
 	}
 	if err != nil {
 		return nil, err
 	}
+	if hash != "" {
+		return nil, ErrPasswordAlreadySet
+	}
+
+	newHash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.db.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, string(newHash), u.ID); err != nil {
+		return nil, err
+	}
+	u.HasPassword = true
+	return &u, nil
+}
+
+// ClearPassword removes a user's password so they must set a new one on next login.
+func (s *Store) ClearPassword(userID int64) error {
+	_, err := s.db.Exec(`UPDATE users SET password_hash = '' WHERE id = ?`, userID)
+	return err
+}
+
+// UpdateRole changes a user's role (admin, viewer, or user).
+func (s *Store) UpdateRole(userID int64, role string) error {
+	if !ValidRole(role) {
+		return errors.New("invalid role")
+	}
+	adminInt := 0
+	if role == RoleAdmin {
+		adminInt = 1
+	}
+	_, err := s.db.Exec(`UPDATE users SET role = ?, is_admin = ? WHERE id = ?`, role, adminInt, userID)
+	return err
+}
+
+// Authenticate verifies username and password, returning the User on success.
+// Returns ErrPasswordSetupRequired if the user exists but has not set a password yet.
+func (s *Store) Authenticate(username, password string) (*User, error) {
+	var (
+		u    User
+		hash string
+	)
+	err := s.db.QueryRow(
+		`SELECT id, username, password_hash, role, created_at FROM users WHERE username = ?`,
+		strings.TrimSpace(username),
+	).Scan(&u.ID, &u.Username, &hash, &u.Role, &u.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrInvalidCredentials
+	}
+	if err != nil {
+		return nil, err
+	}
+	if hash == "" {
+		return nil, ErrPasswordSetupRequired
+	}
 	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)); err != nil {
 		return nil, ErrInvalidCredentials
 	}
-	u.IsAdmin = adminInt != 0
+	u.HasPassword = true
 	return &u, nil
 }
 
 // GetUserByID fetches a user by primary key.
 func (s *Store) GetUserByID(id int64) (*User, error) {
 	var (
-		u        User
-		adminInt int
+		u    User
+		hash string
 	)
 	err := s.db.QueryRow(
-		`SELECT id, username, is_admin, created_at FROM users WHERE id = ?`,
+		`SELECT id, username, password_hash, role, created_at FROM users WHERE id = ?`,
 		id,
-	).Scan(&u.ID, &u.Username, &adminInt, &u.CreatedAt)
+	).Scan(&u.ID, &u.Username, &hash, &u.Role, &u.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
-	u.IsAdmin = adminInt != 0
+	u.HasPassword = hash != ""
 	return &u, nil
 }
 
-// ListUsers returns all users ordered by admin status then username.
+// ListUsers returns all users ordered by role then username.
 func (s *Store) ListUsers() ([]User, error) {
-	rows, err := s.db.Query(`SELECT id, username, is_admin, created_at FROM users ORDER BY is_admin DESC, username ASC`)
+	rows, err := s.db.Query(`
+		SELECT id, username, password_hash, role, created_at
+		FROM users
+		ORDER BY CASE role WHEN 'admin' THEN 0 WHEN 'viewer' THEN 1 ELSE 2 END, username ASC
+	`)
 	if err != nil {
 		return nil, err
 	}
@@ -194,27 +306,14 @@ func (s *Store) ListUsers() ([]User, error) {
 	var users []User
 	for rows.Next() {
 		var u User
-		var adminInt int
-		if err := rows.Scan(&u.ID, &u.Username, &adminInt, &u.CreatedAt); err != nil {
+		var hash string
+		if err := rows.Scan(&u.ID, &u.Username, &hash, &u.Role, &u.CreatedAt); err != nil {
 			return nil, err
 		}
-		u.IsAdmin = adminInt != 0
+		u.HasPassword = hash != ""
 		users = append(users, u)
 	}
 	return users, rows.Err()
-}
-
-// UpdatePassword updates a user's password hash.
-func (s *Store) UpdatePassword(userID int64, newPassword string) error {
-	if len(newPassword) < 4 {
-		return errors.New("password must be at least 4 characters")
-	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
-	if err != nil {
-		return err
-	}
-	_, err = s.db.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, string(hash), userID)
-	return err
 }
 
 // DeleteUser removes a user and their document permissions.
@@ -223,7 +322,7 @@ func (s *Store) DeleteUser(userID int64) error {
 	return err
 }
 
-// GetAllowedDocs returns the set of relative Markdown paths allowed for userID.
+// GetAllowedDocs returns the list of relative Markdown paths allowed for userID.
 func (s *Store) GetAllowedDocs(userID int64) ([]string, error) {
 	rows, err := s.db.Query(`SELECT doc_path FROM user_docs WHERE user_id = ? ORDER BY doc_path ASC`, userID)
 	if err != nil {

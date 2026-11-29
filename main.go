@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"flag"
 	"fmt"
 	"log"
@@ -22,7 +23,6 @@ func main() {
 	contentDir := flag.String("dir", "./content", "Path to the Markdown content directory")
 	port := flag.Int("port", 8080, "HTTP server port")
 	siteName := flag.String("name", "Hexkey", "Site name shown in the top-left header and page title")
-	logoPath := flag.String("logo", "", "Optional path to a cover logo image (PNG/JPEG) for PDF export")
 	dbPath := flag.String("db", "", "Optional SQLite database path; enables login, user permissions, and admin UI")
 	createAdmin := flag.String("create-admin", "", "Create or update an admin account as username:password (requires -db) and exit")
 	flag.Parse()
@@ -70,11 +70,19 @@ func main() {
 		log.Fatalf("failed to initialize renderer: %v", err)
 	}
 
-	pdfRenderer, err := render.NewPDFRenderer(mdRenderer, *logoPath)
+	pdfRenderer, err := render.NewPDFRenderer(mdRenderer)
 	if err != nil {
 		log.Fatalf("failed to initialize PDF renderer: %v", err)
 	}
 	defer pdfRenderer.Close()
+
+	if st != nil {
+		if b64, err := st.GetSetting("pdf_logo"); err == nil && b64 != "" {
+			if raw, err := base64.StdEncoding.DecodeString(b64); err == nil {
+				_ = pdfRenderer.SetLogo(raw)
+			}
+		}
+	}
 
 	srv, err := web.NewServer(web.Config{
 		ContentDir: *contentDir,

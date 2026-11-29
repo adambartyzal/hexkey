@@ -440,6 +440,8 @@ body {
   background-color: var(--bg-subtle);
   border: 1px solid var(--border-default);
   border-radius: 8px;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .admin-card h2 {
@@ -470,9 +472,11 @@ body {
   font-size: 13px;
   font-weight: 500;
   flex: 1;
+  min-width: 0;
 }
 
 .field input,
+.select-input,
 .inline-create-form input[type="text"],
 .inline-create-form input[type="password"] {
   padding: 7px 10px;
@@ -482,6 +486,23 @@ body {
   background-color: var(--bg-canvas);
   border: 1px solid var(--border-default);
   border-radius: 6px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.auth-alt {
+  margin: 16px 0 0;
+  text-align: center;
+  font-size: 13px;
+}
+
+.auth-alt a {
+  color: var(--fg-accent);
+  text-decoration: none;
+}
+
+.auth-alt a:hover {
+  text-decoration: underline;
 }
 
 .field-row {
@@ -586,6 +607,12 @@ body {
   color: var(--danger-fg);
 }
 
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
 .admin-table {
   width: 100%;
   border-collapse: collapse;
@@ -597,6 +624,7 @@ body {
   padding: 8px 10px;
   text-align: left;
   border-bottom: 1px solid var(--border-muted);
+  white-space: nowrap;
 }
 
 .admin-table tr.is-selected {
@@ -607,6 +635,7 @@ body {
   display: flex;
   gap: 6px;
   align-items: center;
+  flex-wrap: nowrap;
 }
 
 .badge {
@@ -616,11 +645,22 @@ body {
   border-radius: 12px;
   border: 1px solid var(--border-default);
   color: var(--fg-muted);
+  white-space: nowrap;
 }
 
 .badge-admin {
   color: var(--fg-accent);
   border-color: var(--fg-accent);
+}
+
+.badge-viewer {
+  color: var(--alert-tip);
+  border-color: var(--alert-tip);
+}
+
+.badge-pending {
+  color: var(--alert-warning);
+  border-color: var(--alert-warning);
 }
 
 .doc-checklist {
@@ -658,4 +698,40 @@ body {
   font-size: 12px;
   color: var(--fg-muted);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+@media (max-width: 640px) {
+  .header-inner {
+    padding: 10px 14px;
+  }
+
+  .page-main {
+    padding: 20px 12px 48px;
+  }
+
+  .admin-card {
+    padding: 16px;
+  }
+
+  .field-row {
+    flex-direction: column;
+  }
+
+  .inline-create-form {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .inline-create-form .btn {
+    align-self: flex-start !important;
+  }
+
+  .doc-check-item {
+    flex-wrap: wrap;
+  }
+
+  .doc-check-path {
+    margin-left: 24px;
+    width: 100%;
+  }
 }

@@ -22,7 +22,7 @@ func newTestServer(t *testing.T) *Server {
 	if err != nil {
 		t.Fatalf("NewMarkdownRenderer: %v", err)
 	}
-	pdfRenderer, err := render.NewPDFRenderer(mdRenderer, "")
+	pdfRenderer, err := render.NewPDFRenderer(mdRenderer)
 	if err != nil {
 		t.Fatalf("NewPDFRenderer: %v", err)
 	}

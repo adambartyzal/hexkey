@@ -25,7 +25,7 @@ func newAuthTestServer(t *testing.T) (*Server, *store.Store) {
 	if err != nil {
 		t.Fatalf("NewMarkdownRenderer: %v", err)
 	}
-	pdfRenderer, err := render.NewPDFRenderer(mdRenderer, "")
+	pdfRenderer, err := render.NewPDFRenderer(mdRenderer)
 	if err != nil {
 		t.Fatalf("NewPDFRenderer: %v", err)
 	}
@@ -92,8 +92,8 @@ func loginCookie(t *testing.T, srv *Server, username, password string) *http.Coo
 	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("login %s failed: status %d", username, rec.Code)
+	if rec.Code != http.StatusSeeOther || strings.HasPrefix(rec.Header().Get("Location"), "/setup") {
+		t.Fatalf("login %s failed: status %d loc=%s", username, rec.Code, rec.Header().Get("Location"))
 	}
 	for _, c := range rec.Result().Cookies() {
 		if c.Name == "hexkey_session" {
@@ -104,7 +104,26 @@ func loginCookie(t *testing.T, srv *Server, username, password string) *http.Coo
 	return nil
 }
 
-func TestAuthAndPerUserAccessControl(t *testing.T) {
+func setupPasswordCookie(t *testing.T, srv *Server, username, password string) *http.Cookie {
+	t.Helper()
+	form := url.Values{"username": {username}, "password": {password}, "confirm": {password}}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/setup", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("setup %s failed: status %d body=%s", username, rec.Code, rec.Body.String())
+	}
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "hexkey_session" {
+			return c
+		}
+	}
+	t.Fatalf("missing session cookie after setup for %s", username)
+	return nil
+}
+
+func TestAuthRolesAndSelfServiceSetup(t *testing.T) {
 	srv, st := newAuthTestServer(t)
 
 	// 1. Unauthenticated requests must redirect to /login
@@ -116,19 +135,45 @@ func TestAuthAndPerUserAccessControl(t *testing.T) {
 		}
 	}
 
-	// 2. Admin creates user "bob" and assigns only Public.md
-	bob, err := st.CreateUser("bob", "bobpass", false)
+	// 2. Admin creates restricted user "bob" (no password) and viewer "carol" (no password)
+	bob, err := st.CreateUser("bob", store.RoleUser)
 	if err != nil {
 		t.Fatalf("CreateUser bob: %v", err)
 	}
 	if err := st.SetAllowedDocs(bob.ID, []string{"Public.md"}); err != nil {
 		t.Fatalf("SetAllowedDocs: %v", err)
 	}
+	if _, err := st.CreateUser("carol", store.RoleViewer); err != nil {
+		t.Fatalf("CreateUser carol: %v", err)
+	}
+
+	// 3. First login attempt by bob redirects to /setup?username=bob
+	form := url.Values{"username": {"bob"}, "password": {""}}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/setup?username=bob") {
+		t.Fatalf("pending user login should redirect to /setup, got %d (%s)", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// 4. Bob and Carol set their own passwords on /setup
+	bobCookie := setupPasswordCookie(t, srv, "bob", "bobsecret")
+	carolCookie := setupPasswordCookie(t, srv, "carol", "carolsecret")
+
+	// Second /setup attempt for bob must be rejected (409 Conflict)
+	rec = httptest.NewRecorder()
+	dupForm := url.Values{"username": {"bob"}, "password": {"hacked"}, "confirm": {"hacked"}}
+	req = httptest.NewRequest(http.MethodPost, "/setup", strings.NewReader(dupForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Errorf("duplicate /setup for bob: got %d, want 409", rec.Code)
+	}
 
 	adminCookie := loginCookie(t, srv, "admin", "adminpass")
-	bobCookie := loginCookie(t, srv, "bob", "bobpass")
 
-	// 3. Admin can see /admin, /Secret, /images/secret.jpg
+	// 5. Admin can access /admin and all docs
 	for _, u := range []string{"/admin", "/Secret", "/images/secret.jpg"} {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, u, nil)
@@ -139,37 +184,40 @@ func TestAuthAndPerUserAccessControl(t *testing.T) {
 		}
 	}
 
-	// 4. Bob's index shows Public Guide and hides Secret Guide
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.AddCookie(bobCookie)
-	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("bob GET /: status %d", rec.Code)
-	}
-	if !strings.Contains(rec.Body.String(), "Public Guide") {
-		t.Errorf("bob index should contain Public Guide")
-	}
-	if strings.Contains(rec.Body.String(), "Secret Guide") {
-		t.Errorf("bob index must NOT contain Secret Guide")
-	}
-
-	// 5. Bob can access Public.md, /pdf/Public, and /images/public.jpg
-	for _, u := range []string{"/Public", "/pdf/Public", "/images/public.jpg"} {
+	// 6. Viewer (carol) sees ALL docs, PDFs, and images, but gets 403 on /admin
+	for _, u := range []string{"/", "/Public", "/Secret", "/pdf/Secret", "/images/secret.jpg"} {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, u, nil)
-		req.AddCookie(bobCookie)
+		req.AddCookie(carolCookie)
 		srv.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
-			t.Errorf("bob GET %s: got %d, want 200", u, rec.Code)
+			t.Errorf("viewer GET %s: got %d, want 200", u, rec.Code)
 		}
 	}
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/admin", nil)
+	req.AddCookie(carolCookie)
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("viewer GET /admin: got %d, want 403", rec.Code)
+	}
 
-	// 6. Bob is denied Secret.md, /pdf/Secret, /images/secret.jpg, and /admin
+	// 7. Restricted user (bob) sees only Public.md and its assets
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/", nil)
+	req.AddCookie(bobCookie)
+	srv.ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), "Public Guide") || strings.Contains(rec.Body.String(), "Secret Guide") {
+		t.Errorf("bob index filtering failed")
+	}
+
 	for _, tc := range []struct {
 		url  string
 		want int
 	}{
+		{"/Public", http.StatusOK},
+		{"/pdf/Public", http.StatusOK},
+		{"/images/public.jpg", http.StatusOK},
 		{"/Secret", http.StatusNotFound},
 		{"/pdf/Secret", http.StatusNotFound},
 		{"/images/secret.jpg", http.StatusNotFound},

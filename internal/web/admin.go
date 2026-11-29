@@ -2,6 +2,9 @@ package web
 
 import (
 	"bytes"
+	"encoding/base64"
+	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -22,19 +25,44 @@ type loginData struct {
 	StyleHash  string
 }
 
-func (s *Server) handleLoginGet(w http.ResponseWriter, r *http.Request) {
-	if s.store == nil {
-		http.Redirect(w, r, "/", http.StatusSeeOther)
-		return
-	}
-	if u := s.currentUser(r); u != nil {
-		http.Redirect(w, r, "/", http.StatusSeeOther)
-		return
-	}
+type setupData struct {
+	SiteName   string
+	Theme      string
+	NextTheme  string
+	CurrentURL string
+	Username   string
+	Next       string
+	Error      string
+	StyleHash  string
+}
 
+type adminData struct {
+	SiteName     string
+	Theme        string
+	NextTheme    string
+	CurrentURL   string
+	StyleHash    string
+	CurrentUser  *store.User
+	Users        []store.User
+	SelectedUser *store.User
+	Docs         []DocEntry
+	GitRepoURL   string
+	GitBranch    string
+	HasGitToken  bool
+	HasLogo      bool
+	LastSync     string
+	FlashMsg     string
+	FlashErr     string
+}
+
+func (s *Server) handleLoginGet(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil || s.currentUser(r) != nil {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
 	theme := currentTheme(r)
 	data := loginData{
-		SiteName:   s.siteName,
+		SiteName:   s.currentSiteName(),
 		Theme:      theme,
 		NextTheme:  otherTheme(theme),
 		CurrentURL: r.URL.RequestURI(),
@@ -59,10 +87,18 @@ func (s *Server) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 	next := sanitizeNextURL(r.FormValue("next"))
 
 	u, err := s.store.Authenticate(username, password)
+	if errors.Is(err, store.ErrPasswordSetupRequired) {
+		q := url.Values{"username": {username}}
+		if next != "/" {
+			q.Set("next", next)
+		}
+		http.Redirect(w, r, "/setup?"+q.Encode(), http.StatusSeeOther)
+		return
+	}
 	if err != nil {
 		theme := currentTheme(r)
 		data := loginData{
-			SiteName:   s.siteName,
+			SiteName:   s.currentSiteName(),
 			Theme:      theme,
 			NextTheme:  otherTheme(theme),
 			CurrentURL: "/login",
@@ -78,29 +114,81 @@ func (s *Server) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, next, http.StatusSeeOther)
 }
 
+func (s *Server) handleSetupGet(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	theme := currentTheme(r)
+	data := setupData{
+		SiteName:   s.currentSiteName(),
+		Theme:      theme,
+		NextTheme:  otherTheme(theme),
+		CurrentURL: r.URL.RequestURI(),
+		Username:   strings.TrimSpace(r.URL.Query().Get("username")),
+		Next:       sanitizeNextURL(r.URL.Query().Get("next")),
+		StyleHash:  s.styleHash,
+	}
+	execHTML(w, func(buf *bytes.Buffer) error { return s.setupTmpl.Execute(buf, data) }, http.StatusOK)
+}
+
+func (s *Server) handleSetupPost(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "Bad request", http.StatusBadRequest)
+		return
+	}
+
+	username := strings.TrimSpace(r.FormValue("username"))
+	password := r.FormValue("password")
+	confirm := r.FormValue("confirm")
+	next := sanitizeNextURL(r.FormValue("next"))
+
+	renderErr := func(msg string, code int) {
+		theme := currentTheme(r)
+		data := setupData{
+			SiteName:   s.currentSiteName(),
+			Theme:      theme,
+			NextTheme:  otherTheme(theme),
+			CurrentURL: "/setup",
+			Username:   username,
+			Next:       next,
+			Error:      msg,
+			StyleHash:  s.styleHash,
+		}
+		execHTML(w, func(buf *bytes.Buffer) error { return s.setupTmpl.Execute(buf, data) }, code)
+	}
+
+	if password != confirm {
+		renderErr("Passwords do not match.", http.StatusBadRequest)
+		return
+	}
+
+	u, err := s.store.SetInitialPassword(username, password)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrPasswordAlreadySet):
+			renderErr("Password is already set for this account. Please sign in normally.", http.StatusConflict)
+		case errors.Is(err, store.ErrInvalidCredentials):
+			renderErr("Unknown username.", http.StatusUnauthorized)
+		default:
+			renderErr(err.Error(), http.StatusBadRequest)
+		}
+		return
+	}
+
+	s.auth.SetSession(w, r, u.ID)
+	http.Redirect(w, r, next, http.StatusSeeOther)
+}
+
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if s.auth != nil {
 		s.auth.ClearSession(w)
 	}
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
-}
-
-type adminData struct {
-	SiteName     string
-	Theme        string
-	NextTheme    string
-	CurrentURL   string
-	StyleHash    string
-	CurrentUser  *store.User
-	Users        []store.User
-	SelectedUser *store.User
-	Docs         []DocEntry
-	GitRepoURL   string
-	GitBranch    string
-	HasGitToken  bool
-	LastSync     string
-	FlashMsg     string
-	FlashErr     string
 }
 
 func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) *store.User {
@@ -113,7 +201,7 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) *store.Use
 		http.Redirect(w, r, "/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
 		return nil
 	}
-	if !u.IsAdmin {
+	if !u.IsAdmin() {
 		s.renderError(w, http.StatusForbidden, "Forbidden", "Admin access is required.", currentTheme(r), r.URL.RequestURI(), u)
 		return nil
 	}
@@ -130,26 +218,25 @@ func (s *Server) handleAdminGet(w http.ResponseWriter, r *http.Request) {
 	repoURL, _ := s.store.GetSetting("git_repo_url")
 	branch, _ := s.store.GetSetting("git_branch")
 	token, _ := s.store.GetSetting("git_token")
+	logoB64, _ := s.store.GetSetting("pdf_logo")
 	lastSync, _ := s.store.GetSetting("git_last_sync")
 
 	var selected *store.User
 	var docs []DocEntry
-	if uidStr := r.URL.Query().Get("user"); uidStr != "" {
-		if uid, err := strconv.ParseInt(uidStr, 10, 64); err == nil {
-			if su, err := s.store.GetUserByID(uid); err == nil {
-				selected = su
-				allowed := s.allowedDocSet(su)
-				docs = s.listAllMarkdownDocs()
-				for i := range docs {
-					docs[i].Checked = su.IsAdmin || allowed[docs[i].Path]
-				}
+	if uid, err := strconv.ParseInt(r.URL.Query().Get("user"), 10, 64); err == nil && uid > 0 {
+		if su, err := s.store.GetUserByID(uid); err == nil {
+			selected = su
+			allowed := s.allowedDocSet(su)
+			docs = s.listAllMarkdownDocs()
+			for i := range docs {
+				docs[i].Checked = su.CanViewAll() || allowed[docs[i].Path]
 			}
 		}
 	}
 
 	theme := currentTheme(r)
 	data := adminData{
-		SiteName:     s.siteName,
+		SiteName:     s.currentSiteName(),
 		Theme:        theme,
 		NextTheme:    otherTheme(theme),
 		CurrentURL:   r.URL.RequestURI(),
@@ -161,6 +248,7 @@ func (s *Server) handleAdminGet(w http.ResponseWriter, r *http.Request) {
 		GitRepoURL:   repoURL,
 		GitBranch:    branch,
 		HasGitToken:  token != "",
+		HasLogo:      logoB64 != "",
 		LastSync:     lastSync,
 		FlashMsg:     r.URL.Query().Get("msg"),
 		FlashErr:     r.URL.Query().Get("err"),
@@ -173,43 +261,61 @@ func (s *Server) handleAdminUserCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := r.ParseForm(); err != nil {
-		http.Redirect(w, r, "/admin?err="+url.QueryEscape("Invalid form data"), http.StatusSeeOther)
+		redirectAdmin(w, r, 0, "", "Invalid form data")
 		return
 	}
-	username := strings.TrimSpace(r.FormValue("username"))
-	password := r.FormValue("password")
-	isAdmin := r.FormValue("is_admin") == "1"
-
-	created, err := s.store.CreateUser(username, password, isAdmin)
+	created, err := s.store.CreateUser(r.FormValue("username"), strings.TrimSpace(r.FormValue("role")))
 	if err != nil {
-		http.Redirect(w, r, "/admin?err="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+		redirectAdmin(w, r, 0, "", err.Error())
 		return
 	}
-	target := "/admin?msg=" + url.QueryEscape("User "+created.Username+" created.")
-	if !created.IsAdmin {
-		target = "/admin?user=" + strconv.FormatInt(created.ID, 10) + "&msg=" + url.QueryEscape("User "+created.Username+" created. Select allowed documents below.")
-	}
-	http.Redirect(w, r, target, http.StatusSeeOther)
+	redirectAdmin(w, r, created.ID, "User "+created.Username+" created (user will set password on first login).", "")
 }
 
-func (s *Server) handleAdminUserPassword(w http.ResponseWriter, r *http.Request) {
-	if s.requireAdmin(w, r) == nil {
+func (s *Server) handleAdminUserRole(w http.ResponseWriter, r *http.Request) {
+	u := s.requireAdmin(w, r)
+	if u == nil {
 		return
 	}
 	if err := r.ParseForm(); err != nil {
-		http.Redirect(w, r, "/admin?err="+url.QueryEscape("Invalid form data"), http.StatusSeeOther)
+		redirectAdmin(w, r, 0, "", "Invalid form data")
 		return
 	}
 	uid, err := strconv.ParseInt(r.FormValue("user_id"), 10, 64)
 	if err != nil {
-		http.Redirect(w, r, "/admin?err="+url.QueryEscape("Invalid user"), http.StatusSeeOther)
+		redirectAdmin(w, r, 0, "", "Invalid user")
 		return
 	}
-	if err := s.store.UpdatePassword(uid, r.FormValue("password")); err != nil {
-		http.Redirect(w, r, "/admin?user="+strconv.FormatInt(uid, 10)+"&err="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+	role := strings.TrimSpace(r.FormValue("role"))
+	if uid == u.ID && role != store.RoleAdmin {
+		redirectAdmin(w, r, uid, "", "Cannot remove admin role from your own account.")
 		return
 	}
-	http.Redirect(w, r, "/admin?user="+strconv.FormatInt(uid, 10)+"&msg="+url.QueryEscape("Password updated."), http.StatusSeeOther)
+	if err := s.store.UpdateRole(uid, role); err != nil {
+		redirectAdmin(w, r, uid, "", err.Error())
+		return
+	}
+	redirectAdmin(w, r, uid, "Role updated.", "")
+}
+
+func (s *Server) handleAdminUserResetPassword(w http.ResponseWriter, r *http.Request) {
+	if s.requireAdmin(w, r) == nil {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		redirectAdmin(w, r, 0, "", "Invalid form data")
+		return
+	}
+	uid, err := strconv.ParseInt(r.FormValue("user_id"), 10, 64)
+	if err != nil {
+		redirectAdmin(w, r, 0, "", "Invalid user")
+		return
+	}
+	if err := s.store.ClearPassword(uid); err != nil {
+		redirectAdmin(w, r, uid, "", err.Error())
+		return
+	}
+	redirectAdmin(w, r, uid, "Password cleared. User can now set a new password on next login.", "")
 }
 
 func (s *Server) handleAdminUserDelete(w http.ResponseWriter, r *http.Request) {
@@ -218,19 +324,19 @@ func (s *Server) handleAdminUserDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := r.ParseForm(); err != nil {
-		http.Redirect(w, r, "/admin?err="+url.QueryEscape("Invalid form data"), http.StatusSeeOther)
+		redirectAdmin(w, r, 0, "", "Invalid form data")
 		return
 	}
 	uid, err := strconv.ParseInt(r.FormValue("user_id"), 10, 64)
 	if err != nil || uid == u.ID {
-		http.Redirect(w, r, "/admin?err="+url.QueryEscape("Cannot delete your own active account."), http.StatusSeeOther)
+		redirectAdmin(w, r, 0, "", "Cannot delete your own active account.")
 		return
 	}
 	if err := s.store.DeleteUser(uid); err != nil {
-		http.Redirect(w, r, "/admin?err="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+		redirectAdmin(w, r, 0, "", err.Error())
 		return
 	}
-	http.Redirect(w, r, "/admin?msg="+url.QueryEscape("User deleted."), http.StatusSeeOther)
+	redirectAdmin(w, r, 0, "User deleted.", "")
 }
 
 func (s *Server) handleAdminUserDocs(w http.ResponseWriter, r *http.Request) {
@@ -238,20 +344,19 @@ func (s *Server) handleAdminUserDocs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := r.ParseForm(); err != nil {
-		http.Redirect(w, r, "/admin?err="+url.QueryEscape("Invalid form data"), http.StatusSeeOther)
+		redirectAdmin(w, r, 0, "", "Invalid form data")
 		return
 	}
 	uid, err := strconv.ParseInt(r.FormValue("user_id"), 10, 64)
 	if err != nil {
-		http.Redirect(w, r, "/admin?err="+url.QueryEscape("Invalid user"), http.StatusSeeOther)
+		redirectAdmin(w, r, 0, "", "Invalid user")
 		return
 	}
-	selectedDocs := r.Form["docs"]
-	if err := s.store.SetAllowedDocs(uid, selectedDocs); err != nil {
-		http.Redirect(w, r, "/admin?user="+strconv.FormatInt(uid, 10)+"&err="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+	if err := s.store.SetAllowedDocs(uid, r.Form["docs"]); err != nil {
+		redirectAdmin(w, r, uid, "", err.Error())
 		return
 	}
-	http.Redirect(w, r, "/admin?user="+strconv.FormatInt(uid, 10)+"&msg="+url.QueryEscape("Document permissions saved."), http.StatusSeeOther)
+	redirectAdmin(w, r, uid, "Document permissions saved.", "")
 }
 
 func (s *Server) handleAdminGitSync(w http.ResponseWriter, r *http.Request) {
@@ -259,7 +364,7 @@ func (s *Server) handleAdminGitSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := r.ParseForm(); err != nil {
-		http.Redirect(w, r, "/admin?err="+url.QueryEscape("Invalid form data"), http.StatusSeeOther)
+		redirectAdmin(w, r, 0, "", "Invalid form data")
 		return
 	}
 
@@ -278,7 +383,7 @@ func (s *Server) handleAdminGitSync(w http.ResponseWriter, r *http.Request) {
 
 	token, _ := s.store.GetSetting("git_token")
 	if s.syncer == nil {
-		http.Redirect(w, r, "/admin?err="+url.QueryEscape("Git syncer not configured"), http.StatusSeeOther)
+		redirectAdmin(w, r, 0, "", "Git syncer not configured")
 		return
 	}
 
@@ -288,18 +393,99 @@ func (s *Server) handleAdminGitSync(w http.ResponseWriter, r *http.Request) {
 		Token:   token,
 	})
 	if err != nil {
-		http.Redirect(w, r, "/admin?err="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+		redirectAdmin(w, r, 0, "", err.Error())
 		return
 	}
-
 	if err := s.reopenRoot(); err != nil {
-		http.Redirect(w, r, "/admin?err="+url.QueryEscape("Synced, but failed to reopen content dir: "+err.Error()), http.StatusSeeOther)
+		redirectAdmin(w, r, 0, "", "Synced, but failed to reopen content dir: "+err.Error())
 		return
 	}
 
-	stamp := summary + " at " + time.Now().Format("2006-01-02 15:04:05")
-	_ = s.store.SetSetting("git_last_sync", stamp)
-	http.Redirect(w, r, "/admin?msg="+url.QueryEscape("Repository synced: "+summary), http.StatusSeeOther)
+	_ = s.store.SetSetting("git_last_sync", summary+" at "+time.Now().Format("2006-01-02 15:04:05"))
+	redirectAdmin(w, r, 0, "Repository synced: "+summary, "")
+}
+
+func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
+	if s.requireAdmin(w, r) == nil {
+		return
+	}
+	if err := r.ParseMultipartForm(2 << 20); err != nil {
+		if err := r.ParseForm(); err != nil {
+			redirectAdmin(w, r, 0, "", "Invalid form data")
+			return
+		}
+	}
+
+	siteName := strings.TrimSpace(r.FormValue("site_name"))
+	if err := s.store.SetSetting("site_name", siteName); err != nil {
+		redirectAdmin(w, r, 0, "", err.Error())
+		return
+	}
+
+	if r.FormValue("clear_logo") == "1" {
+		_ = s.store.SetSetting("pdf_logo", "")
+		if s.pdf != nil {
+			_ = s.pdf.SetLogo(nil)
+		}
+	} else if f, _, err := r.FormFile("logo"); err == nil {
+		defer f.Close()
+		raw, err := io.ReadAll(io.LimitReader(f, 2<<20))
+		if err != nil {
+			redirectAdmin(w, r, 0, "", "Failed to read uploaded logo")
+			return
+		}
+		if len(raw) > 0 {
+			if s.pdf != nil {
+				if err := s.pdf.SetLogo(raw); err != nil {
+					redirectAdmin(w, r, 0, "", err.Error())
+					return
+				}
+			}
+			if err := s.store.SetSetting("pdf_logo", base64.StdEncoding.EncodeToString(raw)); err != nil {
+				redirectAdmin(w, r, 0, "", err.Error())
+				return
+			}
+		}
+	}
+
+	redirectAdmin(w, r, 0, "Site settings saved.", "")
+}
+
+func (s *Server) handleAdminLogo(w http.ResponseWriter, r *http.Request) {
+	if s.requireAdmin(w, r) == nil {
+		return
+	}
+	b64, err := s.store.GetSetting("pdf_logo")
+	if err != nil || b64 == "" {
+		http.NotFound(w, r)
+		return
+	}
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", http.DetectContentType(raw))
+	w.Header().Set("Cache-Control", "no-cache")
+	_, _ = w.Write(raw)
+}
+
+func redirectAdmin(w http.ResponseWriter, r *http.Request, userID int64, msg, errMsg string) {
+	q := url.Values{}
+	if userID > 0 {
+		q.Set("user", strconv.FormatInt(userID, 10))
+	}
+	if msg != "" {
+		q.Set("msg", msg)
+	}
+	if errMsg != "" {
+		q.Set("err", errMsg)
+	}
+	target := "/admin"
+	if encoded := q.Encode(); encoded != "" {
+		target += "?" + encoded
+	}
+	http.Redirect(w, r, target, http.StatusSeeOther)
 }
 
 func execHTML(w http.ResponseWriter, renderFn func(*bytes.Buffer) error, status int) {
