@@ -551,6 +551,7 @@ body {
   font-family: inherit;
   font-size: 13px;
   font-weight: 500;
+  line-height: 1.4;
   color: var(--fg-default);
   background-color: var(--btn-bg);
   border: 1px solid var(--btn-border);
@@ -623,6 +624,7 @@ body {
 .admin-table td {
   padding: 8px 10px;
   text-align: left;
+  vertical-align: middle;
   border-bottom: 1px solid var(--border-muted);
   white-space: nowrap;
 }
@@ -631,7 +633,7 @@ body {
   background-color: var(--bg-canvas);
 }
 
-.actions-cell {
+.actions-group {
   display: flex;
   gap: 6px;
   align-items: center;

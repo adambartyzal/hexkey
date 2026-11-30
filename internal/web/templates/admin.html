@@ -113,20 +113,22 @@
               {{if .HasPassword}}<span class="muted-text">Active</span>
               {{else}}<span class="badge badge-pending">Pending setup</span>{{end}}
             </td>
-            <td class="actions-cell">
-              <a class="btn btn-sm" href="/admin?user={{.ID}}">Manage</a>
-              {{if and .HasPassword (ne .ID $.CurrentUser.ID)}}
-              <form method="POST" action="/admin/users/reset-password" class="inline-form">
-                <input type="hidden" name="user_id" value="{{.ID}}">
-                <button class="btn btn-sm" type="submit">Reset Password</button>
-              </form>
-              {{end}}
-              {{if ne .ID $.CurrentUser.ID}}
-              <form method="POST" action="/admin/users/delete" class="inline-form">
-                <input type="hidden" name="user_id" value="{{.ID}}">
-                <button class="btn btn-sm btn-danger" type="submit">Delete</button>
-              </form>
-              {{end}}
+            <td>
+              <div class="actions-group">
+                <a class="btn btn-sm" href="/admin?user={{.ID}}">Manage</a>
+                {{if and .HasPassword (ne .ID $.CurrentUser.ID)}}
+                <form method="POST" action="/admin/users/reset-password" class="inline-form">
+                  <input type="hidden" name="user_id" value="{{.ID}}">
+                  <button class="btn btn-sm" type="submit">Reset Password</button>
+                </form>
+                {{end}}
+                {{if ne .ID $.CurrentUser.ID}}
+                <form method="POST" action="/admin/users/delete" class="inline-form">
+                  <input type="hidden" name="user_id" value="{{.ID}}">
+                  <button class="btn btn-sm btn-danger" type="submit">Delete</button>
+                </form>
+                {{end}}
+              </div>
             </td>
           </tr>
           {{end}}
