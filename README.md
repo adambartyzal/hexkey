@@ -9,7 +9,7 @@ A **zero-JavaScript**, single-binary Go web server for viewing Markdown document
 - **GitHub-flavored Markdown** — tables, task lists, blockquotes, code blocks, inline HTML images, Unicode heading anchors, and GitHub Alerts (`[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`).
 - **Day & Night mode** — toggled via the icon button in the header (cookie-backed, no JS).
 - **Server-side Mermaid diagrams** — rendered purely in Go using `mermaid-go` with orthogonal ELK routing by default.
-- **Server-side A4 PDF export** — consistent PDF output across all browsers with a centered cover page (plus optional uploaded logo), 25 mm margins, bottom-center page numbers, clickable TOC links, Mermaid diagrams, Inkscape SVG support, and smart table/heading pagination.
+- **Server-side A4 PDF export** — consistent PDF output across all browsers with a centered cover page (plus optional uploaded logo), 25 mm margins, bottom-center page numbers, automatic PDF outline bookmarks from headings, clickable TOC links, Mermaid diagrams, Inkscape SVG support, and smart table/heading pagination.
 - **Optional Auth, Roles & Admin UI (`-db`)** —
   - Three roles: **Admin** (full access + `/admin`), **Viewer** (read-only access to all docs), and **User** (read-only access only to assigned docs and their referenced images).
   - Self-service first-login password setup (`/setup`) and one-click admin password reset.

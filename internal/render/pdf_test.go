@@ -78,6 +78,45 @@ Příliš žluťoučký kůň | 123
 	if len(pdfBytes) < 10000 {
 		t.Fatalf("unexpectedly small PDF: %d bytes", len(pdfBytes))
 	}
+	if !bytes.Contains(pdfBytes, []byte("/Outlines")) {
+		t.Fatalf("expected PDF to contain /Outlines bookmarks")
+	}
+}
+
+func TestRenderPDFOutlineSkippedLevels(t *testing.T) {
+	md, err := NewMarkdownRenderer()
+	if err != nil {
+		t.Fatalf("NewMarkdownRenderer: %v", err)
+	}
+	pdfR, err := NewPDFRenderer(md)
+	if err != nil {
+		t.Fatalf("NewPDFRenderer: %v", err)
+	}
+	defer pdfR.Close()
+
+	src := []byte(`# Manuál
+
+## Kapitola jedna
+
+Text.
+
+#### Hlubší podkapitola
+
+Text.
+
+### Prostřední podkapitola
+
+Text.
+
+## Kapitola dvě
+`)
+	pdfBytes, err := pdfR.RenderPDF("Manuál", src, t.TempDir())
+	if err != nil {
+		t.Fatalf("RenderPDF: %v", err)
+	}
+	if !bytes.Contains(pdfBytes, []byte("/Outlines")) {
+		t.Fatalf("expected PDF to contain /Outlines bookmarks")
+	}
 }
 
 func TestRenderPDFWithMermaid(t *testing.T) {

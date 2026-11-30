@@ -217,6 +217,7 @@ type pdfWriter struct {
 	headingIDs    parser.IDs
 	coverTitle    string
 	checkedFirst  bool
+	outlineLevels []int
 }
 
 func (w *pdfWriter) availWidth() float64      { return w.rightEdge - w.leftEdge }
@@ -330,12 +331,17 @@ func (w *pdfWriter) renderHeading(n *ast.Heading) {
 	w.doc.SetLeftMargin(w.leftEdge)
 	w.doc.SetX(w.leftEdge)
 
+	bookmarkY := w.doc.GetY()
 	slug := string(w.headingIDs.Generate([]byte(text), ast.KindHeading))
-	w.doc.SetLink(w.getAnchorLink(slug), w.doc.GetY(), w.doc.PageNo())
+	w.doc.SetLink(w.getAnchorLink(slug), bookmarkY, w.doc.PageNo())
 
 	w.doc.SetFont("NotoSans", "B", fontSize)
 	w.doc.SetTextColor(31, 35, 40)
-	w.doc.MultiCell(w.availWidth(), lineH, sanitizePDFText(text), "", "L", false)
+
+	safeText := sanitizePDFText(text)
+	w.addBookmark(safeText, n.Level, bookmarkY)
+
+	w.doc.MultiCell(w.availWidth(), lineH, safeText, "", "L", false)
 
 	if underline {
 		y := w.doc.GetY() + 1.0
@@ -345,6 +351,17 @@ func (w *pdfWriter) renderHeading(n *ast.Heading) {
 		w.doc.SetY(y + 0.5)
 	}
 	w.doc.Ln(spaceAfter)
+}
+
+// addBookmark registers a PDF outline entry normalized so bookmark depth always
+// starts at 0 and never skips intermediate levels (required by PDF/fpdf).
+func (w *pdfWriter) addBookmark(title string, headingLevel int, y float64) {
+	for len(w.outlineLevels) > 0 && w.outlineLevels[len(w.outlineLevels)-1] >= headingLevel {
+		w.outlineLevels = w.outlineLevels[:len(w.outlineLevels)-1]
+	}
+	depth := len(w.outlineLevels)
+	w.outlineLevels = append(w.outlineLevels, headingLevel)
+	w.doc.Bookmark(title, depth, y)
 }
 
 func (w *pdfWriter) minFollowHeight(node ast.Node) float64 {
