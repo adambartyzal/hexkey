@@ -137,7 +137,7 @@
       </div>
 
       <h3>Add User</h3>
-      <p class="muted-text" style="margin: 0 0 10px;">New users set their own password on first login at <code>/setup</code>.</p>
+      <p class="muted-text" style="margin: 0 0 10px;">Creating a user generates a single-use invite link (valid for 7 days) so they can set their own password.</p>
       <form method="POST" action="/admin/users/create" class="inline-create-form">
         <input type="text" name="username" placeholder="Username" required>
         <select name="role" class="select-input">
@@ -152,6 +152,22 @@
     {{if .SelectedUser}}
     <section class="admin-card">
       <h2>Manage {{.SelectedUser.Username}}</h2>
+
+      {{if not .SelectedUser.HasPassword}}
+      <h3>Invite Link</h3>
+      <div class="invite-box">
+        {{if .InviteURL}}
+        <p class="muted-text" style="margin: 0 0 8px;">Send this single-use link to <strong>{{.SelectedUser.Username}}</strong> (valid until {{.InviteExpires}}):</p>
+        <input type="text" readonly class="invite-url-input" value="{{.InviteURL}}">
+        {{else}}
+        <p class="muted-text" style="margin: 0 0 8px;">No active invite link (expired or pending from an older version). Generate a new link below:</p>
+        {{end}}
+        <form method="POST" action="/admin/users/reset-password" class="inline-form" style="margin-top: 8px;">
+          <input type="hidden" name="user_id" value="{{.SelectedUser.ID}}">
+          <button class="btn btn-sm" type="submit">Generate New Invite Link</button>
+        </form>
+      </div>
+      {{end}}
 
       <h3>Role</h3>
       <form method="POST" action="/admin/users/role" class="inline-create-form">
@@ -191,15 +207,13 @@
       </form>
       {{end}}
 
-      <h3>Password</h3>
       {{if .SelectedUser.HasPassword}}
+      <h3>Password</h3>
       <form method="POST" action="/admin/users/reset-password" class="inline-create-form">
         <input type="hidden" name="user_id" value="{{.SelectedUser.ID}}">
         <button class="btn btn-danger" type="submit">Reset Password</button>
-        <span class="muted-text">Clears the password so the user can set a new one on next login.</span>
+        <span class="muted-text">Clears the password, signs out active sessions, and generates a new single-use invite link.</span>
       </form>
-      {{else}}
-      <p class="muted-text">No password set yet — user will set their own password on first login at <code>/setup</code>.</p>
       {{end}}
     </section>
     {{end}}

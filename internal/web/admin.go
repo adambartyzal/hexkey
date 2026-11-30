@@ -26,33 +26,36 @@ type loginData struct {
 }
 
 type setupData struct {
-	SiteName   string
-	Theme      string
-	NextTheme  string
-	CurrentURL string
-	Username   string
-	Next       string
-	Error      string
-	StyleHash  string
-}
-
-type adminData struct {
 	SiteName     string
 	Theme        string
 	NextTheme    string
 	CurrentURL   string
+	Username     string
+	Token        string
+	InvalidToken bool
+	Error        string
 	StyleHash    string
-	CurrentUser  *store.User
-	Users        []store.User
-	SelectedUser *store.User
-	Docs         []DocEntry
-	GitRepoURL   string
-	GitBranch    string
-	HasGitToken  bool
-	HasLogo      bool
-	LastSync     string
-	FlashMsg     string
-	FlashErr     string
+}
+
+type adminData struct {
+	SiteName      string
+	Theme         string
+	NextTheme     string
+	CurrentURL    string
+	StyleHash     string
+	CurrentUser   *store.User
+	Users         []store.User
+	SelectedUser  *store.User
+	InviteURL     string
+	InviteExpires string
+	Docs          []DocEntry
+	GitRepoURL    string
+	GitBranch     string
+	HasGitToken   bool
+	HasLogo       bool
+	LastSync      string
+	FlashMsg      string
+	FlashErr      string
 }
 
 func (s *Server) handleLoginGet(w http.ResponseWriter, r *http.Request) {
@@ -87,14 +90,6 @@ func (s *Server) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 	next := sanitizeNextURL(r.FormValue("next"))
 
 	u, err := s.store.Authenticate(username, password)
-	if errors.Is(err, store.ErrPasswordSetupRequired) {
-		q := url.Values{"username": {username}}
-		if next != "/" {
-			q.Set("next", next)
-		}
-		http.Redirect(w, r, "/setup?"+q.Encode(), http.StatusSeeOther)
-		return
-	}
 	if err != nil {
 		theme := currentTheme(r)
 		data := loginData{
@@ -120,13 +115,27 @@ func (s *Server) handleSetupGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	theme := currentTheme(r)
+	token := strings.TrimSpace(r.URL.Query().Get("token"))
+	u, err := s.store.GetUserBySetupToken(token)
+	if err != nil {
+		data := setupData{
+			SiteName:     s.currentSiteName(),
+			Theme:        theme,
+			NextTheme:    otherTheme(theme),
+			CurrentURL:   "/setup",
+			InvalidToken: true,
+			StyleHash:    s.styleHash,
+		}
+		execHTML(w, func(buf *bytes.Buffer) error { return s.setupTmpl.Execute(buf, data) }, http.StatusNotFound)
+		return
+	}
 	data := setupData{
 		SiteName:   s.currentSiteName(),
 		Theme:      theme,
 		NextTheme:  otherTheme(theme),
 		CurrentURL: r.URL.RequestURI(),
-		Username:   strings.TrimSpace(r.URL.Query().Get("username")),
-		Next:       sanitizeNextURL(r.URL.Query().Get("next")),
+		Username:   u.Username,
+		Token:      token,
 		StyleHash:  s.styleHash,
 	}
 	execHTML(w, func(buf *bytes.Buffer) error { return s.setupTmpl.Execute(buf, data) }, http.StatusOK)
@@ -142,20 +151,33 @@ func (s *Server) handleSetupPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	username := strings.TrimSpace(r.FormValue("username"))
+	token := strings.TrimSpace(r.FormValue("token"))
 	password := r.FormValue("password")
 	confirm := r.FormValue("confirm")
-	next := sanitizeNextURL(r.FormValue("next"))
+	theme := currentTheme(r)
+
+	pendingUser, err := s.store.GetUserBySetupToken(token)
+	if err != nil {
+		data := setupData{
+			SiteName:     s.currentSiteName(),
+			Theme:        theme,
+			NextTheme:    otherTheme(theme),
+			CurrentURL:   "/setup",
+			InvalidToken: true,
+			StyleHash:    s.styleHash,
+		}
+		execHTML(w, func(buf *bytes.Buffer) error { return s.setupTmpl.Execute(buf, data) }, http.StatusNotFound)
+		return
+	}
 
 	renderErr := func(msg string, code int) {
-		theme := currentTheme(r)
 		data := setupData{
 			SiteName:   s.currentSiteName(),
 			Theme:      theme,
 			NextTheme:  otherTheme(theme),
-			CurrentURL: "/setup",
-			Username:   username,
-			Next:       next,
+			CurrentURL: "/setup?token=" + url.QueryEscape(token),
+			Username:   pendingUser.Username,
+			Token:      token,
 			Error:      msg,
 			StyleHash:  s.styleHash,
 		}
@@ -167,21 +189,26 @@ func (s *Server) handleSetupPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	u, err := s.store.SetInitialPassword(username, password)
+	u, err := s.store.SetInitialPasswordByToken(token, password)
 	if err != nil {
-		switch {
-		case errors.Is(err, store.ErrPasswordAlreadySet):
-			renderErr("Password is already set for this account. Please sign in normally.", http.StatusConflict)
-		case errors.Is(err, store.ErrInvalidCredentials):
-			renderErr("Unknown username.", http.StatusUnauthorized)
-		default:
-			renderErr(err.Error(), http.StatusBadRequest)
+		if errors.Is(err, store.ErrInvalidInviteToken) {
+			data := setupData{
+				SiteName:     s.currentSiteName(),
+				Theme:        theme,
+				NextTheme:    otherTheme(theme),
+				CurrentURL:   "/setup",
+				InvalidToken: true,
+				StyleHash:    s.styleHash,
+			}
+			execHTML(w, func(buf *bytes.Buffer) error { return s.setupTmpl.Execute(buf, data) }, http.StatusNotFound)
+			return
 		}
+		renderErr(err.Error(), http.StatusBadRequest)
 		return
 	}
 
 	s.auth.SetSession(w, r, u.ID)
-	http.Redirect(w, r, next, http.StatusSeeOther)
+	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -221,8 +248,12 @@ func (s *Server) handleAdminGet(w http.ResponseWriter, r *http.Request) {
 	logoB64, _ := s.store.GetSetting("pdf_logo")
 	lastSync, _ := s.store.GetSetting("git_last_sync")
 
-	var selected *store.User
-	var docs []DocEntry
+	var (
+		selected      *store.User
+		docs          []DocEntry
+		inviteURL     string
+		inviteExpires string
+	)
 	if uid, err := strconv.ParseInt(r.URL.Query().Get("user"), 10, 64); err == nil && uid > 0 {
 		if su, err := s.store.GetUserByID(uid); err == nil {
 			selected = su
@@ -231,29 +262,55 @@ func (s *Server) handleAdminGet(w http.ResponseWriter, r *http.Request) {
 			for i := range docs {
 				docs[i].Checked = su.CanViewAll() || allowed[docs[i].Path]
 			}
+			if su.HasValidInvite() {
+				inviteURL = requestBaseURL(r) + "/setup?token=" + su.SetupToken
+				inviteExpires = time.Unix(su.SetupExpiresAt, 0).UTC().Format("2006-01-02 15:04 UTC")
+			}
 		}
 	}
 
 	theme := currentTheme(r)
 	data := adminData{
-		SiteName:     s.currentSiteName(),
-		Theme:        theme,
-		NextTheme:    otherTheme(theme),
-		CurrentURL:   r.URL.RequestURI(),
-		StyleHash:    s.styleHash,
-		CurrentUser:  u,
-		Users:        users,
-		SelectedUser: selected,
-		Docs:         docs,
-		GitRepoURL:   repoURL,
-		GitBranch:    branch,
-		HasGitToken:  token != "",
-		HasLogo:      logoB64 != "",
-		LastSync:     lastSync,
-		FlashMsg:     r.URL.Query().Get("msg"),
-		FlashErr:     r.URL.Query().Get("err"),
+		SiteName:      s.currentSiteName(),
+		Theme:         theme,
+		NextTheme:     otherTheme(theme),
+		CurrentURL:    r.URL.RequestURI(),
+		StyleHash:     s.styleHash,
+		CurrentUser:   u,
+		Users:         users,
+		SelectedUser:  selected,
+		InviteURL:     inviteURL,
+		InviteExpires: inviteExpires,
+		Docs:          docs,
+		GitRepoURL:    repoURL,
+		GitBranch:     branch,
+		HasGitToken:   token != "",
+		HasLogo:       logoB64 != "",
+		LastSync:      lastSync,
+		FlashMsg:      r.URL.Query().Get("msg"),
+		FlashErr:      r.URL.Query().Get("err"),
 	}
 	execHTML(w, func(buf *bytes.Buffer) error { return s.adminTmpl.Execute(buf, data) }, http.StatusOK)
+}
+
+func requestBaseURL(r *http.Request) string {
+	host := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
+	if idx := strings.Index(host, ","); idx >= 0 {
+		host = strings.TrimSpace(host[:idx])
+	}
+	if host == "" {
+		host = strings.TrimSpace(r.Host)
+	}
+	if host == "" {
+		return ""
+	}
+	scheme := "http"
+	if r.TLS != nil ||
+		strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") ||
+		strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Ssl")), "on") {
+		scheme = "https"
+	}
+	return scheme + "://" + host
 }
 
 func (s *Server) handleAdminUserCreate(w http.ResponseWriter, r *http.Request) {
@@ -269,7 +326,7 @@ func (s *Server) handleAdminUserCreate(w http.ResponseWriter, r *http.Request) {
 		redirectAdmin(w, r, 0, "", err.Error())
 		return
 	}
-	redirectAdmin(w, r, created.ID, "User "+created.Username+" created (user will set password on first login).", "")
+	redirectAdmin(w, r, created.ID, "User "+created.Username+" created. Share the invite link below so they can set their password.", "")
 }
 
 func (s *Server) handleAdminUserRole(w http.ResponseWriter, r *http.Request) {
@@ -299,7 +356,8 @@ func (s *Server) handleAdminUserRole(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminUserResetPassword(w http.ResponseWriter, r *http.Request) {
-	if s.requireAdmin(w, r) == nil {
+	u := s.requireAdmin(w, r)
+	if u == nil {
 		return
 	}
 	if err := r.ParseForm(); err != nil {
@@ -311,11 +369,17 @@ func (s *Server) handleAdminUserResetPassword(w http.ResponseWriter, r *http.Req
 		redirectAdmin(w, r, 0, "", "Invalid user")
 		return
 	}
-	if err := s.store.ClearPassword(uid); err != nil {
+	token, err := s.store.ClearPassword(uid)
+	if err != nil {
 		redirectAdmin(w, r, uid, "", err.Error())
 		return
 	}
-	redirectAdmin(w, r, uid, "Password cleared. User can now set a new password on next login.", "")
+	if uid == u.ID {
+		s.auth.ClearSession(w)
+		http.Redirect(w, r, "/setup?token="+url.QueryEscape(token), http.StatusSeeOther)
+		return
+	}
+	redirectAdmin(w, r, uid, "Password cleared and a new invite link generated below.", "")
 }
 
 func (s *Server) handleAdminUserDelete(w http.ResponseWriter, r *http.Request) {

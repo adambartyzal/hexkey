@@ -104,26 +104,26 @@ func loginCookie(t *testing.T, srv *Server, username, password string) *http.Coo
 	return nil
 }
 
-func setupPasswordCookie(t *testing.T, srv *Server, username, password string) *http.Cookie {
+func setupPasswordCookie(t *testing.T, srv *Server, token, password string) *http.Cookie {
 	t.Helper()
-	form := url.Values{"username": {username}, "password": {password}, "confirm": {password}}
+	form := url.Values{"token": {token}, "password": {password}, "confirm": {password}}
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/setup", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("setup %s failed: status %d body=%s", username, rec.Code, rec.Body.String())
+		t.Fatalf("setup with token failed: status %d body=%s", rec.Code, rec.Body.String())
 	}
 	for _, c := range rec.Result().Cookies() {
 		if c.Name == "hexkey_session" {
 			return c
 		}
 	}
-	t.Fatalf("missing session cookie after setup for %s", username)
+	t.Fatalf("missing session cookie after setup")
 	return nil
 }
 
-func TestAuthRolesAndSelfServiceSetup(t *testing.T) {
+func TestAuthRolesAndInviteSetup(t *testing.T) {
 	srv, st := newAuthTestServer(t)
 
 	// 1. Unauthenticated requests must redirect to /login
@@ -135,40 +135,58 @@ func TestAuthRolesAndSelfServiceSetup(t *testing.T) {
 		}
 	}
 
-	// 2. Admin creates restricted user "bob" (no password) and viewer "carol" (no password)
+	// 2. Admin creates restricted user "bob" and viewer "carol" — both get single-use invite tokens
 	bob, err := st.CreateUser("bob", store.RoleUser)
 	if err != nil {
 		t.Fatalf("CreateUser bob: %v", err)
 	}
+	if !bob.HasValidInvite() {
+		t.Fatalf("expected bob to have a valid invite token")
+	}
 	if err := st.SetAllowedDocs(bob.ID, []string{"Public.md"}); err != nil {
 		t.Fatalf("SetAllowedDocs: %v", err)
 	}
-	if _, err := st.CreateUser("carol", store.RoleViewer); err != nil {
+	carol, err := st.CreateUser("carol", store.RoleViewer)
+	if err != nil {
 		t.Fatalf("CreateUser carol: %v", err)
 	}
 
-	// 3. First login attempt by bob redirects to /setup?username=bob
+	// 3. Pending user cannot log in or enumerate/hijack account via /login or /setup without token
 	form := url.Values{"username": {"bob"}, "password": {""}}
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/setup?username=bob") {
-		t.Fatalf("pending user login should redirect to /setup, got %d (%s)", rec.Code, rec.Header().Get("Location"))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("pending user /login must return 401 (no setup redirect), got %d (%s)", rec.Code, rec.Header().Get("Location"))
 	}
 
-	// 4. Bob and Carol set their own passwords on /setup
-	bobCookie := setupPasswordCookie(t, srv, "bob", "bobsecret")
-	carolCookie := setupPasswordCookie(t, srv, "carol", "carolsecret")
+	for _, badURL := range []string{"/setup", "/setup?username=bob", "/setup?token=invalid-token"} {
+		rec = httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, badURL, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("GET %s without valid invite token: got %d, want 404", badURL, rec.Code)
+		}
+	}
 
-	// Second /setup attempt for bob must be rejected (409 Conflict)
+	// 4. Valid invite link renders setup form for bob, then sets password and signs in
 	rec = httptest.NewRecorder()
-	dupForm := url.Values{"username": {"bob"}, "password": {"hacked"}, "confirm": {"hacked"}}
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/setup?token="+bob.SetupToken, nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "bob") {
+		t.Fatalf("GET /setup with valid token: got %d", rec.Code)
+	}
+
+	bobCookie := setupPasswordCookie(t, srv, bob.SetupToken, "bobsecret")
+	carolCookie := setupPasswordCookie(t, srv, carol.SetupToken, "carolsecret")
+
+	// Reusing bob's invite token must be rejected (404 Not Found)
+	rec = httptest.NewRecorder()
+	dupForm := url.Values{"token": {bob.SetupToken}, "password": {"hacked"}, "confirm": {"hacked"}}
 	req = httptest.NewRequest(http.MethodPost, "/setup", strings.NewReader(dupForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusConflict {
-		t.Errorf("duplicate /setup for bob: got %d, want 409", rec.Code)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("reused invite token for bob: got %d, want 404", rec.Code)
 	}
 
 	adminCookie := loginCookie(t, srv, "admin", "adminpass")
@@ -230,5 +248,32 @@ func TestAuthRolesAndSelfServiceSetup(t *testing.T) {
 		if rec.Code != tc.want {
 			t.Errorf("bob GET %s: got %d, want %d", tc.url, rec.Code, tc.want)
 		}
+	}
+
+	// 8. Resetting bob's password immediately invalidates bob's session and issues a new invite token
+	newToken, err := st.ClearPassword(bob.ID)
+	if err != nil || newToken == "" || newToken == bob.SetupToken {
+		t.Fatalf("ClearPassword failed to issue a fresh token: err=%v", err)
+	}
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/Public", nil)
+	req.AddCookie(bobCookie)
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/login") {
+		t.Errorf("bob session should be invalidated after password reset, got %d", rec.Code)
+	}
+
+	// Bob can set a new password using the fresh invite token
+	_ = setupPasswordCookie(t, srv, newToken, "bobnewpass")
+
+	// 9. Admin resetting their own password is redirected straight to /setup?token=...
+	resetForm := url.Values{"user_id": {"1"}}
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/admin/users/reset-password", strings.NewReader(resetForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(adminCookie)
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/setup?token=") {
+		t.Fatalf("admin self password reset should redirect to /setup?token=..., got %d (%s)", rec.Code, rec.Header().Get("Location"))
 	}
 }

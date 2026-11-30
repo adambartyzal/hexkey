@@ -22,19 +22,19 @@
   <main class="page-main">
     <div class="auth-card">
       <h1>Set Password</h1>
-      <p class="muted-text" style="text-align: center; margin: 0 0 16px;">Choose a password for your account.</p>
+      {{if .InvalidToken}}
+      <div class="flash flash-error" style="margin-bottom: 12px;">This invite link is invalid or has expired. Ask an administrator for a new invite link.</div>
+      <p class="auth-alt"><a href="/login">← Back to Sign in</a></p>
+      {{else}}
+      <p class="muted-text" style="text-align: center; margin: 0 0 16px;">Choose a password for <strong>{{.Username}}</strong>.</p>
       {{if .Error}}
       <div class="flash flash-error" style="margin-bottom: 12px;">{{.Error}}</div>
       {{end}}
       <form method="POST" action="/setup" class="stack-form">
-        <input type="hidden" name="next" value="{{.Next}}">
-        <label class="field">
-          <span>Username</span>
-          <input type="text" name="username" value="{{.Username}}" autocomplete="username" required{{if not .Username}} autofocus{{end}}>
-        </label>
+        <input type="hidden" name="token" value="{{.Token}}">
         <label class="field">
           <span>New Password</span>
-          <input type="password" name="password" autocomplete="new-password" minlength="4" required{{if .Username}} autofocus{{end}}>
+          <input type="password" name="password" autocomplete="new-password" minlength="4" required autofocus>
         </label>
         <label class="field">
           <span>Confirm Password</span>
@@ -43,6 +43,7 @@
         <button class="btn btn-primary" type="submit">Set Password &amp; Sign In</button>
       </form>
       <p class="auth-alt"><a href="/login">← Back to Sign in</a></p>
+      {{end}}
     </div>
   </main>
 </body>

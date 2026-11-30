@@ -665,6 +665,24 @@ body {
   border-color: var(--alert-warning);
 }
 
+.invite-box {
+  padding: 12px 14px;
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-default);
+  border-radius: 6px;
+}
+
+.invite-url-input {
+  width: 100%;
+  padding: 7px 10px;
+  font-size: 13px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--fg-default);
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  border-radius: 6px;
+}
+
 .doc-checklist {
   display: flex;
   flex-direction: column;

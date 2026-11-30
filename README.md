@@ -12,7 +12,7 @@ A **zero-JavaScript**, single-binary Go web server for viewing Markdown document
 - **Server-side A4 PDF export** — consistent PDF output across all browsers with a centered cover page (plus optional uploaded logo), 25 mm margins, bottom-center page numbers, automatic PDF outline bookmarks from headings, clickable TOC links, Mermaid diagrams, Inkscape SVG support, and smart table/heading pagination.
 - **Optional Auth, Roles & Admin UI (`-db`)** —
   - Three roles: **Admin** (full access + `/admin`), **Viewer** (read-only access to all docs), and **User** (read-only access only to assigned docs and their referenced images).
-  - Self-service first-login password setup (`/setup`) and one-click admin password reset.
+  - Single-use invite links (`/setup?token=...`, valid 7 days) for first-login password setup and one-click admin password reset.
   - Built-in **Git Repository Sync** (shallow clone/pull via pure-Go `go-git`, HTTPS + optional token or local path).
   - Live **Site Name** and **PDF Cover Logo** settings persisted in SQLite.
 
@@ -66,7 +66,7 @@ When started with `-db`, Hexkey requires authentication and enables `/admin` for
   - **Admin** — full read access to all documents, PDF export, and `/admin` management.
   - **Viewer** — read-only access to all documents and PDFs; no access to `/admin`.
   - **User** — read-only access strictly to documents checked in `/admin` and images/assets referenced by those documents.
-- **Self-service passwords**: Admins create accounts with a username and role only. On first login (or after an admin clicks **Reset Password**), the user is redirected to `/setup` to choose their own password. Resetting a password immediately invalidates existing sessions for that account.
+- **Invite links & password reset**: Creating a user (or clicking **Reset Password**) generates a cryptographically random, single-use `/setup?token=...` invite link valid for 7 days. Share that link with the user so they can set their own password. Pending accounts cannot be hijacked or enumerated from `/login`, and resetting a password immediately invalidates existing sessions.
 - **Site Settings**: Update the **Site Name** and upload a **PDF Cover Logo** (PNG, JPEG, or GIF, up to 5 MB) directly in `/admin` without restarting the server.
 - **Git Repository Sync**: Clone or pull a Git repository (HTTPS with optional access token, or a local path) directly into `-dir`.
   > **Note:** Switching to a different repository URL replaces the contents of `-dir`. Point `-dir` to a dedicated content directory (or use the default `./content`) when using Git Sync.

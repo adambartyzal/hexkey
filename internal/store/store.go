@@ -2,6 +2,7 @@ package store
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"errors"
@@ -18,24 +19,32 @@ const (
 	RoleAdmin  = "admin"  // Full access + /admin management
 	RoleViewer = "viewer" // Read-only access to all documents and assets
 	RoleUser   = "user"   // Read-only access only to assigned documents
+
+	// InviteTTL is how long a single-use password setup invite link stays valid.
+	InviteTTL = 7 * 24 * time.Hour
 )
 
 var (
 	// ErrInvalidCredentials is returned when username or password does not match.
 	ErrInvalidCredentials = errors.New("invalid username or password")
-	// ErrPasswordSetupRequired is returned when a user has not set their password yet.
-	ErrPasswordSetupRequired = errors.New("password setup required")
-	// ErrPasswordAlreadySet is returned when trying to run initial setup on an active account.
-	ErrPasswordAlreadySet = errors.New("password is already set")
+	// ErrInvalidInviteToken is returned when a setup invite token is missing, unknown, used, or expired.
+	ErrInvalidInviteToken = errors.New("invite link is invalid or has expired")
 )
 
 // User represents a Hexkey account stored in SQLite.
 type User struct {
-	ID          int64
-	Username    string
-	Role        string
-	HasPassword bool
-	CreatedAt   string
+	ID             int64
+	Username       string
+	Role           string
+	HasPassword    bool
+	SetupToken     string
+	SetupExpiresAt int64
+	CreatedAt      string
+}
+
+// HasValidInvite returns true if the user is pending setup and has a non-expired invite token.
+func (u *User) HasValidInvite() bool {
+	return u != nil && !u.HasPassword && u.SetupToken != "" && u.SetupExpiresAt > time.Now().Unix()
 }
 
 // IsAdmin returns true if the user has full administrative privileges.
@@ -93,6 +102,8 @@ CREATE TABLE IF NOT EXISTS users (
 	password_hash TEXT NOT NULL DEFAULT '',
 	is_admin INTEGER NOT NULL DEFAULT 0,
 	role TEXT NOT NULL DEFAULT 'user',
+	setup_token TEXT NOT NULL DEFAULT '',
+	setup_expires_at INTEGER NOT NULL DEFAULT 0,
 	created_at TEXT NOT NULL
 );
 
@@ -112,8 +123,8 @@ CREATE TABLE IF NOT EXISTS settings (
 		return fmt.Errorf("migrate sqlite schema: %w", err)
 	}
 
-	// Upgrade older databases that don't yet have the role column.
-	var hasRoleCol bool
+	// Inspect existing columns so older databases upgrade seamlessly.
+	cols := make(map[string]bool)
 	rows, err := s.db.Query(`PRAGMA table_info(users)`)
 	if err != nil {
 		return err
@@ -126,13 +137,13 @@ CREATE TABLE IF NOT EXISTS settings (
 			dflt       sql.NullString
 			pk         int
 		)
-		if err := rows.Scan(&cid, &name, &ctyp, &notnull, &dflt, &pk); err == nil && name == "role" {
-			hasRoleCol = true
+		if err := rows.Scan(&cid, &name, &ctyp, &notnull, &dflt, &pk); err == nil {
+			cols[name] = true
 		}
 	}
 	_ = rows.Close()
 
-	if !hasRoleCol {
+	if !cols["role"] {
 		if _, err := s.db.Exec(`ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'`); err != nil {
 			return fmt.Errorf("add role column: %w", err)
 		}
@@ -140,10 +151,28 @@ CREATE TABLE IF NOT EXISTS settings (
 			return fmt.Errorf("backfill admin roles: %w", err)
 		}
 	}
+	if !cols["setup_token"] {
+		if _, err := s.db.Exec(`ALTER TABLE users ADD COLUMN setup_token TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add setup_token column: %w", err)
+		}
+	}
+	if !cols["setup_expires_at"] {
+		if _, err := s.db.Exec(`ALTER TABLE users ADD COLUMN setup_expires_at INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("add setup_expires_at column: %w", err)
+		}
+	}
 	return nil
 }
 
-// CreateUser creates a new user without a password (the user sets it on first login).
+func generateInviteToken() (string, int64, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", 0, fmt.Errorf("generate invite token: %w", err)
+	}
+	return hex.EncodeToString(b), time.Now().Add(InviteTTL).Unix(), nil
+}
+
+// CreateUser creates a new user without a password and generates a single-use invite token.
 func (s *Store) CreateUser(username, role string) (*User, error) {
 	username = strings.TrimSpace(username)
 	if username == "" {
@@ -153,6 +182,11 @@ func (s *Store) CreateUser(username, role string) (*User, error) {
 		role = RoleUser
 	}
 
+	token, expiresAt, err := generateInviteToken()
+	if err != nil {
+		return nil, err
+	}
+
 	now := time.Now().UTC().Format(time.RFC3339)
 	adminInt := 0
 	if role == RoleAdmin {
@@ -160,8 +194,8 @@ func (s *Store) CreateUser(username, role string) (*User, error) {
 	}
 
 	res, err := s.db.Exec(
-		`INSERT INTO users (username, password_hash, is_admin, role, created_at) VALUES (?, '', ?, ?, ?)`,
-		username, adminInt, role, now,
+		`INSERT INTO users (username, password_hash, is_admin, role, setup_token, setup_expires_at, created_at) VALUES (?, '', ?, ?, ?, ?, ?)`,
+		username, adminInt, role, token, expiresAt, now,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create user %q: %w", username, err)
@@ -170,7 +204,15 @@ func (s *Store) CreateUser(username, role string) (*User, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &User{ID: id, Username: username, Role: role, HasPassword: false, CreatedAt: now}, nil
+	return &User{
+		ID:             id,
+		Username:       username,
+		Role:           role,
+		HasPassword:    false,
+		SetupToken:     token,
+		SetupExpiresAt: expiresAt,
+		CreatedAt:      now,
+	}, nil
 }
 
 // UpsertAdmin creates an admin user or updates the password & admin role if the user exists.
@@ -185,18 +227,23 @@ func (s *Store) UpsertAdmin(username, password string) error {
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	_, err = s.db.Exec(`
-		INSERT INTO users (username, password_hash, is_admin, role, created_at)
-		VALUES (?, ?, 1, 'admin', ?)
-		ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash, is_admin = 1, role = 'admin'
+		INSERT INTO users (username, password_hash, is_admin, role, setup_token, setup_expires_at, created_at)
+		VALUES (?, ?, 1, 'admin', '', 0, ?)
+		ON CONFLICT(username) DO UPDATE SET
+			password_hash = excluded.password_hash,
+			is_admin = 1,
+			role = 'admin',
+			setup_token = '',
+			setup_expires_at = 0
 	`, username, string(hash), now)
 	return err
 }
 
-// SetInitialPassword sets a password for a user whose password_hash is currently empty.
-func (s *Store) SetInitialPassword(username, password string) (*User, error) {
-	username = strings.TrimSpace(username)
-	if len(password) < 4 {
-		return nil, errors.New("password must be at least 4 characters")
+// GetUserBySetupToken resolves a valid, non-expired single-use invite token.
+func (s *Store) GetUserBySetupToken(token string) (*User, error) {
+	token = strings.TrimSpace(token)
+	if len(token) < 32 {
+		return nil, ErrInvalidInviteToken
 	}
 
 	var (
@@ -204,34 +251,70 @@ func (s *Store) SetInitialPassword(username, password string) (*User, error) {
 		hash string
 	)
 	err := s.db.QueryRow(
-		`SELECT id, username, password_hash, role, created_at FROM users WHERE username = ?`,
-		username,
-	).Scan(&u.ID, &u.Username, &hash, &u.Role, &u.CreatedAt)
+		`SELECT id, username, password_hash, role, setup_token, setup_expires_at, created_at FROM users WHERE setup_token = ?`,
+		token,
+	).Scan(&u.ID, &u.Username, &hash, &u.Role, &u.SetupToken, &u.SetupExpiresAt, &u.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrInvalidCredentials
+		return nil, ErrInvalidInviteToken
 	}
 	if err != nil {
 		return nil, err
 	}
-	if hash != "" {
-		return nil, ErrPasswordAlreadySet
+	if subtle.ConstantTimeCompare([]byte(u.SetupToken), []byte(token)) != 1 {
+		return nil, ErrInvalidInviteToken
+	}
+	if hash != "" || u.SetupExpiresAt <= time.Now().Unix() {
+		return nil, ErrInvalidInviteToken
+	}
+	u.HasPassword = false
+	return &u, nil
+}
+
+// SetInitialPasswordByToken sets a password for the user matching a valid invite token
+// and immediately invalidates the token so it cannot be reused.
+func (s *Store) SetInitialPasswordByToken(token, password string) (*User, error) {
+	u, err := s.GetUserBySetupToken(token)
+	if err != nil {
+		return nil, err
+	}
+	if len(password) < 4 {
+		return nil, errors.New("password must be at least 4 characters")
 	}
 
 	newHash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.db.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, string(newHash), u.ID); err != nil {
+	res, err := s.db.Exec(
+		`UPDATE users SET password_hash = ?, setup_token = '', setup_expires_at = 0 WHERE id = ? AND password_hash = '' AND setup_token = ?`,
+		string(newHash), u.ID, u.SetupToken,
+	)
+	if err != nil {
 		return nil, err
 	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrInvalidInviteToken
+	}
 	u.HasPassword = true
-	return &u, nil
+	u.SetupToken = ""
+	u.SetupExpiresAt = 0
+	return u, nil
 }
 
-// ClearPassword removes a user's password so they must set a new one on next login.
-func (s *Store) ClearPassword(userID int64) error {
-	_, err := s.db.Exec(`UPDATE users SET password_hash = '' WHERE id = ?`, userID)
-	return err
+// ClearPassword removes a user's password and generates a fresh single-use invite token.
+func (s *Store) ClearPassword(userID int64) (string, error) {
+	token, expiresAt, err := generateInviteToken()
+	if err != nil {
+		return "", err
+	}
+	_, err = s.db.Exec(
+		`UPDATE users SET password_hash = '', setup_token = ?, setup_expires_at = ? WHERE id = ?`,
+		token, expiresAt, userID,
+	)
+	if err != nil {
+		return "", err
+	}
+	return token, nil
 }
 
 // UpdateRole changes a user's role (admin, viewer, or user).
@@ -248,7 +331,7 @@ func (s *Store) UpdateRole(userID int64, role string) error {
 }
 
 // Authenticate verifies username and password, returning the User on success.
-// Returns ErrPasswordSetupRequired if the user exists but has not set a password yet.
+// Accounts without a password return ErrInvalidCredentials so pending accounts cannot be enumerated.
 func (s *Store) Authenticate(username, password string) (*User, error) {
 	var (
 		u    User
@@ -265,7 +348,7 @@ func (s *Store) Authenticate(username, password string) (*User, error) {
 		return nil, err
 	}
 	if hash == "" {
-		return nil, ErrPasswordSetupRequired
+		return nil, ErrInvalidCredentials
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)); err != nil {
 		return nil, ErrInvalidCredentials
@@ -281,9 +364,9 @@ func (s *Store) GetUserByID(id int64) (*User, error) {
 		hash string
 	)
 	err := s.db.QueryRow(
-		`SELECT id, username, password_hash, role, created_at FROM users WHERE id = ?`,
+		`SELECT id, username, password_hash, role, setup_token, setup_expires_at, created_at FROM users WHERE id = ?`,
 		id,
-	).Scan(&u.ID, &u.Username, &hash, &u.Role, &u.CreatedAt)
+	).Scan(&u.ID, &u.Username, &hash, &u.Role, &u.SetupToken, &u.SetupExpiresAt, &u.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -294,7 +377,7 @@ func (s *Store) GetUserByID(id int64) (*User, error) {
 // ListUsers returns all users ordered by role then username.
 func (s *Store) ListUsers() ([]User, error) {
 	rows, err := s.db.Query(`
-		SELECT id, username, password_hash, role, created_at
+		SELECT id, username, password_hash, role, setup_token, setup_expires_at, created_at
 		FROM users
 		ORDER BY CASE role WHEN 'admin' THEN 0 WHEN 'viewer' THEN 1 ELSE 2 END, username ASC
 	`)
@@ -307,7 +390,7 @@ func (s *Store) ListUsers() ([]User, error) {
 	for rows.Next() {
 		var u User
 		var hash string
-		if err := rows.Scan(&u.ID, &u.Username, &hash, &u.Role, &u.CreatedAt); err != nil {
+		if err := rows.Scan(&u.ID, &u.Username, &hash, &u.Role, &u.SetupToken, &u.SetupExpiresAt, &u.CreatedAt); err != nil {
 			return nil, err
 		}
 		u.HasPassword = hash != ""
